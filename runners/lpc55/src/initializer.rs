@@ -10,7 +10,7 @@ use hal::traits::wg::digital::v2::InputPin;
 use hal::traits::wg::timer::Cancel;
 use hal::typestates::init_state::Unknown;
 use hal::typestates::pin::state::Gpio;
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 use usb_device::device::{UsbDeviceBuilder, UsbVidPid};
 
 use trussed::platform::UserInterface;
@@ -20,6 +20,7 @@ use board::traits::buttons::Press;
 use board::traits::rgb_led::RgbLed;
 
 use crate::{build_constants, clock_controller, types};
+use core::sync::atomic::{AtomicU32, AtomicU8};
 use ref_swap::OptionRefSwap;
 use trussed_core::InterruptFlag;
 
@@ -30,6 +31,13 @@ static NFC_APDU_CHANNEL: apdu_dispatch::interchanges::Channel =
     apdu_dispatch::interchanges::Channel::new();
 static USB_APDU_CHANNEL: apdu_dispatch::interchanges::Channel =
     apdu_dispatch::interchanges::Channel::new();
+/// Slot of the current USB APDU, and the slots whose card was powered on or off.
+static CCID_CURRENT_SLOT: AtomicU8 = AtomicU8::new(0);
+static CCID_SLOT_RESETS: AtomicU32 = AtomicU32::new(0);
+/// APDU state per CCID slot; slot 0 is shared with NFC. Static to keep it off the init stack.
+static APDU_SESSIONS: ConstStaticCell<
+    heapless::Vec<apdu_dispatch::dispatch::Session, { types::CCID_SLOTS }>,
+> = ConstStaticCell::new(heapless::Vec::new());
 /// Static CTAPHID channel.
 static CTAPHID_CHANNEL: ctaphid_dispatch::Channel<{ ctaphid_dispatch::DEFAULT_MESSAGE_SIZE }> =
     ctaphid_dispatch::Channel::new();
@@ -583,7 +591,16 @@ impl Initializer {
 
             // NB: Card issuer's data can be at most 13 bytes (otherwise the constructor panics).
             // So for instance "Hacker Solo 2" would work, but "Solo 2 (custom)" would not.
-            let ccid = usbd_ccid::Ccid::new(usb_bus, contact_requester, Some(b"Solo 2"));
+            let ccid = usbd_ccid::Ccid::with_slots(
+                usb_bus,
+                contact_requester,
+                Some(b"Solo 2"),
+                usbd_ccid::Slots {
+                    count: types::CCID_SLOTS as u8,
+                    current: &CCID_CURRENT_SLOT,
+                    resets: &CCID_SLOT_RESETS,
+                },
+            );
 
             let current_time = basic_stage.perf_timer.elapsed().0 / 1000;
             let mut ctaphid = usbd_ctaphid::CtapHid::with_interrupt(
@@ -703,10 +720,22 @@ impl Initializer {
         usb_stage: &mut stages::Usb,
     ) -> stages::Interfaces {
         info!("making interfaces");
+        let sessions = APDU_SESSIONS.take();
+        for _ in 0..types::CCID_SLOTS {
+            sessions
+                .push(apdu_dispatch::dispatch::Session::new())
+                .ok()
+                .unwrap();
+        }
         let apdu_dispatch = types::ApduDispatch::new(
             usb_stage.contact_responder.take().unwrap(),
             nfc_stage.contactless_responder.take().unwrap(),
-        );
+            sessions,
+        )
+        .with_contact_slots(apdu_dispatch::dispatch::ContactSlots {
+            current: &CCID_CURRENT_SLOT,
+            resets: &CCID_SLOT_RESETS,
+        });
         let ctaphid_dispatch = types::CtaphidDispatch::with_interrupt(
             usb_stage.ctaphid_responder.take().unwrap(),
             Some(&CTAPHID_INTERRUPT),

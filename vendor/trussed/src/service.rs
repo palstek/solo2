@@ -835,9 +835,8 @@ impl<P: Platform, D: Dispatch> Service<P, D> {
                 .set_status(ui::Status::Processing);
 
             let tag = current_tag.get();
-            let entry = ep.clients[..ep.len]
+            let entry = ep.clients
                 .iter_mut()
-                .filter_map(|e| e.as_mut())
                 .find(|(t, _, _)| *t == tag);
             let reply_result = if let Some((_, ctx, backends)) = entry {
                 if backends.is_empty() {

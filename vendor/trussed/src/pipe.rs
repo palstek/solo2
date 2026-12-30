@@ -52,8 +52,12 @@ impl<'a, I: 'static, C: Default> ServiceEndpoint<'a, I, C> {
 /// Multiplexed endpoint: a single shared interchange's `Responder` plus a
 /// table mapping `ClientTag` → `(Context<C>, backends)`. Used by
 /// `Service::process_multiplexed` to route an incoming request to the right
-/// app's context based on `CURRENT_TAG`. Holds up to `MAX_CLIENTS` entries.
-pub const MAX_MULTIPLEXED_CLIENTS: usize = 8;
+/// app's context based on `CURRENT_TAG`. The table is caller-provided, so its size
+/// is the caller's choice and it can live in static memory.
+pub struct MultiplexedEndpoint<'a, I: 'static, C> {
+    pub interchange: TrussedResponder<'a>,
+    pub clients: &'a mut heapless::VecView<MultiplexedClientEntry<I, C>>,
+}
 
 pub type MultiplexedClientEntry<I, C> = (
     crate::client::ClientTag,
@@ -61,23 +65,19 @@ pub type MultiplexedClientEntry<I, C> = (
     &'static [BackendId<I>],
 );
 
-pub struct MultiplexedEndpoint<'a, I: 'static, C> {
-    pub interchange: TrussedResponder<'a>,
-    pub clients: [Option<MultiplexedClientEntry<I, C>>; MAX_MULTIPLEXED_CLIENTS],
-    pub len: usize,
-}
-
 impl<'a, I: 'static, C> MultiplexedEndpoint<'a, I, C> {
-    pub fn new(interchange: TrussedResponder<'a>) -> Self {
+    pub fn new(
+        interchange: TrussedResponder<'a>,
+        clients: &'a mut heapless::VecView<MultiplexedClientEntry<I, C>>,
+    ) -> Self {
         Self {
             interchange,
-            clients: [const { None }; MAX_MULTIPLEXED_CLIENTS],
-            len: 0,
+            clients,
         }
     }
 
     /// Register a multiplexed client's tag, context, and backends list.
-    /// Returns `Err(entry)` if the table is already at `MAX_MULTIPLEXED_CLIENTS`.
+    /// Returns `Err(entry)` if the table is full.
     // The `Err` hands the (large) entry back so the caller can recover it
     // without allocation; boxing would defeat the no_std, alloc-free design.
     #[allow(clippy::result_large_err)]
@@ -85,12 +85,7 @@ impl<'a, I: 'static, C> MultiplexedEndpoint<'a, I, C> {
         &mut self,
         entry: MultiplexedClientEntry<I, C>,
     ) -> core::result::Result<(), MultiplexedClientEntry<I, C>> {
-        if self.len >= MAX_MULTIPLEXED_CLIENTS {
-            return Err(entry);
-        }
-        self.clients[self.len] = Some(entry);
-        self.len += 1;
-        Ok(())
+        self.clients.push(entry)
     }
 }
 

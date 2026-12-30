@@ -14,6 +14,8 @@ apdu-dispatch            .workspace = true
 ctaphid-dispatch         .workspace = true
 fido-authenticator       .workspace = true
 littlefs2                .workspace = true
+heapless                 .workspace = true
+static_cell              .workspace = true
 trussed                  .workspace = true
 trussed-auth             .workspace = true
 trussed-auth-backend     .workspace = true
@@ -25,3 +27,7 @@ trussed-hpke             .workspace = true
 trussed-manage           .workspace = true
 trussed-staging          .workspace = true
 trussed-wrap-key-to-file .workspace = true
+
+[features]
+# Room for five more OpenPGP cards in the trussed client table.
+multicard = []

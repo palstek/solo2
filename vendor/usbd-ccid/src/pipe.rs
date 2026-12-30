@@ -1,10 +1,11 @@
 use core::convert::TryFrom;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use heapless::Vec;
 
 use crate::{
     constants::*,
     types::packet::{
-        Chain, ChainedPacket as _, Command as PacketCommand, DataBlock, Error as PacketError,
+        Chain, ChainedPacket as _, Command as PacketCommand, CommandType, DataBlock, Error as PacketError,
         ExtPacket, PacketWithData as _, RawPacket, RawPacketExt as _, XfrBlock,
     },
 };
@@ -31,11 +32,28 @@ enum Error {
     XfrParityError = 0xfd,
     //..
     CmdSlotBusy = 0xE0,
+    // bError is the offset of the bad field
+    BadSlot = 0x05,
     CommandNotSupported = 0x00,
 }
 
 pub(crate) type Requester<'pipe, const N: usize> =
     interchange::Requester<'pipe, heapless::Vec<u8, N>, heapless::Vec<u8, N>>;
+
+/// Slots of the reader and how they are signalled to the consumer of the requests.
+///
+/// At most one command is processed at a time (bMaxCCIDBusySlots = 1), so all slots
+/// share one interchange.
+#[derive(Copy, Clone)]
+pub struct Slots {
+    /// Number of slots, at least 1 and at most 32.
+    pub count: u8,
+    /// Slot of the last request, written before the request is sent.
+    pub current: &'static AtomicU8,
+    /// Bitmask of slots whose card was powered on or off. The consumer must clear the
+    /// bits and reset these cards before it handles the next request.
+    pub resets: &'static AtomicU32,
+}
 
 pub struct Pipe<'bus, 'pipe, Bus, const N: usize>
 where
@@ -44,6 +62,8 @@ where
     pub(crate) write: EndpointIn<'bus, Bus>,
     // pub(crate) rpc: TransportEndpoint<'rpc>,
     seq: u8,
+    slot: u8,
+    slots: Option<Slots>,
     state: State,
     interchange: Requester<'pipe, N>,
     sent: usize,
@@ -71,10 +91,14 @@ where
         write: EndpointIn<'bus, Bus>,
         request_pipe: Requester<'pipe, N>,
         card_issuers_data: Option<&[u8]>,
+        slots: Option<Slots>,
     ) -> Self {
+        assert!(slots.is_none_or(|slots| (1..=32).contains(&slots.count)));
         Self {
             write,
             seq: 0,
+            slot: 0,
+            slots,
             state: State::Idle,
             sent: 0,
             outbox: None,
@@ -93,6 +117,54 @@ where
             bulk_abort: None,
             control_abort: None,
         }
+    }
+
+    pub(crate) fn slot_count(&self) -> u8 {
+        self.slots.map_or(1, |slots| slots.count)
+    }
+
+    /// Tell the consumer that the card in this slot was powered on or off.
+    fn signal_reset(&self, slot: u8) {
+        if let Some(slots) = self.slots {
+            slots.resets.fetch_or(1 << slot, Ordering::Release);
+        }
+    }
+
+    /// The host lost all state: drop the current transfer and reset all cards.
+    /// A request that is being processed cannot be recalled and finishes first.
+    pub(crate) fn bus_reset(&mut self) {
+        for slot in 0..self.slot_count() {
+            self.signal_reset(slot);
+        }
+        self.outbox = None;
+        self.receiving_long = false;
+        self.control_abort = None;
+        self.bulk_abort = None;
+        if self.state != State::Processing {
+            self.state = State::Idle;
+        }
+    }
+
+    /// Reply to a command that does not belong to the current transaction, without
+    /// affecting that transaction.
+    fn reply_out_of_band(&mut self, slot: u8, seq: u8, error: Option<Error>) {
+        if self.outbox.is_some() {
+            return;
+        }
+        let mut packet = RawPacket::zeroed_until(CCID_HEADER_LEN);
+        packet[0] = 0x81;
+        packet[5] = slot;
+        packet[6] = seq;
+        if let Some(error) = error {
+            packet[7] = 1 << 6;
+            if error == Error::BadSlot {
+                // no ICC present
+                packet[7] |= 2;
+            }
+            packet[8] = error as u8;
+        }
+        self.outbox = Some(packet);
+        self.maybe_send_packet();
     }
 
     /// Reset the state of the CCID driver
@@ -203,6 +275,23 @@ where
             self.receiving_long = false;
         }
 
+        let slot = self.ext_packet[5];
+        let seq = self.ext_packet[6];
+        if slot >= self.slot_count() {
+            self.reply_out_of_band(slot, seq, Some(Error::BadSlot));
+            return;
+        }
+        let is_abort = self.ext_packet[0] == CommandType::Abort as u8;
+        let other_slot = slot != self.slot;
+        let busy = matches!(self.state, State::Processing | State::ReadyToSend)
+            || (self.state != State::Idle && other_slot);
+        if busy && (other_slot || !is_abort) {
+            let is_status = self.ext_packet[0] == CommandType::GetSlotStatus as u8;
+            self.reply_out_of_band(slot, seq, (!is_status).then_some(Error::CmdSlotBusy));
+            return;
+        }
+        self.slot = slot;
+
         // info!("{:X?}", &packet).ok();
         // let p = packet.clone();
         // match PacketCommand::try_from(packet) {
@@ -224,9 +313,17 @@ where
 
                 // happy path
                 match command {
-                    PacketCommand::PowerOn(_command) => self.send_atr(),
+                    PacketCommand::PowerOn(_command) => {
+                        self.state = State::Idle;
+                        self.signal_reset(slot);
+                        self.send_atr()
+                    }
 
-                    PacketCommand::PowerOff(_command) => self.send_slot_status_ok(),
+                    PacketCommand::PowerOff(_command) => {
+                        self.state = State::Idle;
+                        self.signal_reset(slot);
+                        self.send_slot_status_ok()
+                    }
 
                     PacketCommand::GetSlotStatus(_command) => self.send_slot_status_ok(),
 
@@ -389,6 +486,7 @@ where
             // Need to send a wait extension request.
             let mut packet = RawPacket::zeroed_until(CCID_HEADER_LEN);
             packet[0] = 0x80;
+            packet[5] = self.slot;
             packet[6] = self.seq;
 
             // CCID_Rev110 6.2-3: Time Extension is requested
@@ -417,6 +515,9 @@ where
 
     #[inline(never)]
     fn call_app(&mut self) {
+        if let Some(slots) = self.slots {
+            slots.current.store(self.slot, Ordering::Release);
+        }
         self.interchange
             .send_request()
             .expect("could not deposit command");
@@ -481,7 +582,7 @@ where
             }
         };
 
-        let primed_packet = DataBlock::new(self.seq, chain, chunk);
+        let primed_packet = DataBlock::new(self.slot, self.seq, chain, chunk);
         // info!("priming {:?}", &primed_packet).ok();
         self.outbox = Some(primed_packet.into());
 
@@ -490,13 +591,14 @@ where
     }
 
     fn send_empty_datablock(&mut self, chain: Chain) {
-        let packet = DataBlock::new(self.seq, chain, &[]).into();
+        let packet = DataBlock::new(self.slot, self.seq, chain, &[]).into();
         self.send_packet_assuming_possible(packet);
     }
 
     fn send_slot_status_ok(&mut self) {
         let mut packet = RawPacket::zeroed_until(CCID_HEADER_LEN);
         packet[0] = 0x81;
+        packet[5] = self.slot;
         packet[6] = self.seq;
         self.send_packet_assuming_possible(packet);
     }
@@ -504,6 +606,7 @@ where
     fn send_slot_status_error(&mut self, error: Error) {
         let mut packet = RawPacket::zeroed_until(CCID_HEADER_LEN);
         packet[0] = 0x6c;
+        packet[5] = self.slot;
         packet[6] = self.seq;
         packet[7] = 1 << 6;
         packet[8] = error as u8;
@@ -514,6 +617,7 @@ where
         let mut packet = RawPacket::zeroed_until(17);
         packet[0] = 0x82;
         packet[1] = 7;
+        packet[5] = self.slot;
         packet[6] = self.seq;
         packet[9] = 1; // T=1
 
@@ -533,6 +637,7 @@ where
     fn send_atr(&mut self) {
         let atr = self.atr.clone();
         let packet = DataBlock::new(
+            self.slot,
             self.seq,
             Chain::BeginsAndEnds,
             &atr,
@@ -608,10 +713,9 @@ where
 
     // Called if we receive an ABORT request on the control pipe.
     pub fn expect_abort(&mut self, slot: u8, seq: u8) {
-        debug_assert!(slot == 0);
-        info!("ABORT expected for seq = {}", seq);
-        // We only have one slot (see FUNCTIONAL_INTERFACE_DESCRIPTOR in constants.rs)
-        if slot != 0 {
+        info!("ABORT expected for slot = {}, seq = {}", slot, seq);
+        // Only the slot of the current transaction has something to abort.
+        if slot != self.slot {
             return;
         }
         if self.bulk_abort == Some(seq) {

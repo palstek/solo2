@@ -5,9 +5,10 @@
 //! board-specific pieces stay in each runner.
 
 use crate::dispatch::{BackendIds, Dispatch, RunnerContext};
+use static_cell::ConstStaticCell;
 use trussed::backend::BackendId;
 use trussed::client::{ClientTag, CurrentTagCell, MultiplexedClient, SharedRequesterCell};
-use trussed::pipe::{MultiplexedEndpoint, TrussedChannel};
+use trussed::pipe::{MultiplexedClientEntry, MultiplexedEndpoint, TrussedChannel};
 use trussed::platform::Platform;
 use trussed::platform::Syscall;
 use trussed::types::{Context, CoreContext};
@@ -41,6 +42,12 @@ pub type TrussedEndpoint = MultiplexedEndpoint<'static, BackendIds, RunnerContex
 /// responder half is owned by the `MultiplexedEndpoint` inside `Trussed` and
 /// pumped by `Service::process_multiplexed`.
 static SHARED_TRUSSED_CHANNEL: TrussedChannel = TrussedChannel::new();
+/// Number of apps that can be registered.
+const MAX_CLIENTS: usize = if cfg!(feature = "multicard") { 13 } else { 8 };
+/// Client table. Static, because moving it around during init needs a lot of stack.
+static CLIENTS: ConstStaticCell<
+    heapless::Vec<MultiplexedClientEntry<BackendIds, RunnerContext>, MAX_CLIENTS>,
+> = ConstStaticCell::new(heapless::Vec::new());
 static SHARED_REQUESTER: SharedRequesterCell = SharedRequesterCell::new();
 /// Set by whichever client most recently submitted a request; read by the
 /// service to find the matching context.
@@ -61,6 +68,8 @@ pub mod client_tag {
     pub const PROVISIONER: ClientTag = 7;
     pub const OATH_EXPORT: ClientTag = 8;
     pub const WALLET: ClientTag = 9;
+    /// First of the additional OpenPGP cards.
+    pub const EXTRA_OPCARDS: ClientTag = 10;
 }
 
 /// Wrapper around the trussed `Service` that owns the multiplexed endpoint.
@@ -79,7 +88,7 @@ impl<B: Platform> Trussed<B> {
         SHARED_REQUESTER.init(req);
         Self {
             service,
-            endpoint: MultiplexedEndpoint::new(resp),
+            endpoint: MultiplexedEndpoint::new(resp, CLIENTS.take()),
         }
     }
 

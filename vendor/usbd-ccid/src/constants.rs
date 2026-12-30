@@ -50,6 +50,8 @@ pub const MAX_BUSY_SLOTS: u8 = 1;
 pub const PIN_SUPPORT: u8 = 0;
 
 // cf. Sec. 5.1 in: https://www.usb.org/sites/default/files/DWG_Smart-Card_CCID_Rev110.pdf
+/// Offset of bMaxSlotIndex, which is set to the actual slot count at runtime.
+pub const MAX_SLOT_INDEX_OFFSET: usize = 2;
 pub const FUNCTIONAL_INTERFACE_DESCRIPTOR: [u8; 52] = [
     // bcdCCID rev1.10
     0x10,

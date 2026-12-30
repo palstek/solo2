@@ -67,15 +67,21 @@ pub trait ChainedPacket: Packet {
 impl ChainedPacket for XfrBlock {}
 
 pub struct DataBlock<'a> {
+    slot: u8,
     seq: u8,
     chain: Chain,
     data: &'a [u8],
 }
 
 impl<'a> DataBlock<'a> {
-    pub fn new(seq: u8, chain: Chain, data: &'a [u8]) -> Self {
+    pub fn new(slot: u8, seq: u8, chain: Chain, data: &'a [u8]) -> Self {
         assert!(data.len() + CCID_HEADER_LEN <= PACKET_SIZE);
-        Self { seq, chain, data }
+        Self {
+            slot,
+            seq,
+            chain,
+            data,
+        }
     }
 }
 
@@ -121,7 +127,7 @@ impl From<DataBlock<'_>> for RawPacket {
                 .expect("Packets should not be more than 4GiB")
                 .to_le_bytes(),
         );
-        packet[5] = 0;
+        packet[5] = block.slot;
         packet[6] = block.seq;
 
         // status
@@ -222,9 +228,6 @@ macro_rules! command_message {
             {
                 if packet.len() < CCID_HEADER_LEN {
                     return Err(Error::ShortPacket);
-                }
-                if packet[5] != 0 {
-                    // wrong slot
                 }
                 let command_byte = packet[0];
                 Ok(match command_byte {

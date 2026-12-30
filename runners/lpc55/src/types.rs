@@ -310,6 +310,18 @@ pub type AdminApp =
 pub type PivApp = piv_authenticator::Authenticator<TrussedClient>;
 #[cfg(feature = "opcard")]
 pub type OpcardApp = opcard::Card<TrussedClient>;
+
+/// Slots of the CCID reader. Each slot has its own OpenPGP card.
+pub const CCID_SLOTS: usize = if cfg!(feature = "multicard") { 6 } else { 1 };
+#[cfg(feature = "opcard")]
+const OPCARD_PATHS: [&littlefs2::path::Path; 6] = [
+    littlefs2::path!("opcard"),
+    littlefs2::path!("opcard2"),
+    littlefs2::path!("opcard3"),
+    littlefs2::path!("opcard4"),
+    littlefs2::path!("opcard5"),
+    littlefs2::path!("opcard6"),
+];
 #[cfg(feature = "oath")]
 pub type SecretsApp = secrets_app::Authenticator<TrussedClient>;
 #[cfg(feature = "oath-export")]
@@ -391,7 +403,8 @@ static FIDO_INTERRUPT: InterruptFlag = InterruptFlag::new();
 #[cfg(feature = "piv-authenticator")]
 static PIV_INTERRUPT: InterruptFlag = InterruptFlag::new();
 #[cfg(feature = "opcard")]
-static OPCARD_INTERRUPT: InterruptFlag = InterruptFlag::new();
+static OPCARD_INTERRUPTS: [InterruptFlag; CCID_SLOTS] =
+    [const { InterruptFlag::new() }; CCID_SLOTS];
 #[cfg(feature = "provisioner-app")]
 static PROVISIONER_INTERRUPT: InterruptFlag = InterruptFlag::new();
 #[cfg(feature = "oath")]
@@ -462,7 +475,7 @@ pub struct Apps {
     #[cfg(feature = "piv-authenticator")]
     pub piv: PivApp,
     #[cfg(feature = "opcard")]
-    pub opcard: OpcardApp,
+    pub opcards: &'static mut heapless::Vec<OpcardApp, CCID_SLOTS>,
     #[cfg(feature = "provisioner-app")]
     pub provisioner: ProvisionerApp,
     #[cfg(feature = "oath-export")]
@@ -542,19 +555,34 @@ impl Apps {
         };
 
         #[cfg(feature = "opcard")]
-        let opcard = {
-            let client = make_client(
-                client_tag::OPCARD,
-                littlefs2::path!("opcard"),
-                trussed,
-                Some(&OPCARD_INTERRUPT),
-                &solo_apps::client::PIV_BACKENDS,
-            );
-            {
+        let opcards = {
+            // Built in place: the init stack has no room for several cards.
+            static OPCARDS: static_cell::ConstStaticCell<heapless::Vec<OpcardApp, CCID_SLOTS>> =
+                static_cell::ConstStaticCell::new(heapless::Vec::new());
+            let opcards = OPCARDS.take();
+            for slot in 0..CCID_SLOTS {
+                let tag = match slot.checked_sub(1) {
+                    None => client_tag::OPCARD,
+                    Some(extra) => client_tag::EXTRA_OPCARDS + extra as u8,
+                };
+                let client = make_client(
+                    tag,
+                    OPCARD_PATHS[slot],
+                    trussed,
+                    Some(&OPCARD_INTERRUPTS[slot]),
+                    &solo_apps::client::PIV_BACKENDS,
+                );
                 let mut opts = opcard::Options::default();
                 opts.storage = trussed_core::types::Location::External;
-                OpcardApp::new(client, opts)
+                #[cfg(feature = "multicard")]
+                {
+                    // GnuPG tells cards apart by serial number. The last digit is the card.
+                    let uuid = hal::uuid();
+                    opts.serial = [uuid[0], uuid[1], uuid[2], (uuid[3] << 4) | (slot as u8 + 1)];
+                }
+                opcards.push(OpcardApp::new(client, opts)).ok().unwrap();
             }
+            opcards
         };
 
         #[cfg(feature = "oath")]
@@ -632,7 +660,7 @@ impl Apps {
             #[cfg(feature = "piv-authenticator")]
             piv,
             #[cfg(feature = "opcard")]
-            opcard,
+            opcards,
             #[cfg(feature = "provisioner-app")]
             provisioner,
             #[cfg(feature = "oath-export")]
@@ -640,29 +668,41 @@ impl Apps {
         }
     }
 
+    /// Calls `f` with the apps of slot 0 and with the apps of the other CCID slots.
     #[inline(never)]
     pub fn apdu_dispatch<F, T>(&mut self, f: F) -> T
     where
-        F: FnOnce(&mut [&mut dyn ApduApp]) -> T,
+        F: for<'b> FnOnce(&mut [&'b mut dyn ApduApp], &mut [&'b mut dyn ApduApp]) -> T,
     {
-        f(&mut [
-            #[cfg(feature = "ndef-app")]
-            &mut NdefFidoGate::<LpcNfcClock, _>::new(&mut self.ndef),
-            #[cfg(feature = "piv-authenticator")]
-            &mut self.piv,
-            #[cfg(feature = "opcard")]
-            &mut self.opcard,
-            #[cfg(feature = "oath")]
-            &mut self.secrets,
-            #[cfg(feature = "fido-authenticator")]
-            &mut FidoNdefStamp::<LpcNfcClock, _>::new(&mut self.fido),
-            #[cfg(feature = "admin-app")]
-            &mut self.admin,
-            #[cfg(feature = "provisioner-app")]
-            &mut self.provisioner,
-            #[cfg(feature = "oath-export")]
-            &mut self.oath_export,
-        ])
+        #[cfg(feature = "opcard")]
+        let (opcard, other_opcards) = self.opcards.split_first_mut().unwrap();
+        #[allow(unused_mut)]
+        let mut slot_apps: heapless::Vec<&mut dyn ApduApp, CCID_SLOTS> = heapless::Vec::new();
+        #[cfg(feature = "opcard")]
+        for opcard in other_opcards {
+            slot_apps.push(opcard).ok().unwrap();
+        }
+        f(
+            &mut [
+                #[cfg(feature = "ndef-app")]
+                &mut NdefFidoGate::<LpcNfcClock, _>::new(&mut self.ndef),
+                #[cfg(feature = "piv-authenticator")]
+                &mut self.piv,
+                #[cfg(feature = "opcard")]
+                opcard,
+                #[cfg(feature = "oath")]
+                &mut self.secrets,
+                #[cfg(feature = "fido-authenticator")]
+                &mut FidoNdefStamp::<LpcNfcClock, _>::new(&mut self.fido),
+                #[cfg(feature = "admin-app")]
+                &mut self.admin,
+                #[cfg(feature = "provisioner-app")]
+                &mut self.provisioner,
+                #[cfg(feature = "oath-export")]
+                &mut self.oath_export,
+            ],
+            &mut slot_apps,
+        )
     }
 
     #[inline(never)]

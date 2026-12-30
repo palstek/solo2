@@ -5,7 +5,7 @@ use embedded_time::duration::Extensions;
 
 use crate::{
     constants::*,
-    pipe::Pipe,
+    pipe::{Pipe, Slots},
     types::{packet::RawPacket, ClassRequest, Status},
 };
 
@@ -37,6 +37,26 @@ where
         request_pipe: Requester<'pipe, N>,
         card_issuers_data: Option<&[u8]>,
     ) -> Self {
+        Self::build(allocator, request_pipe, card_issuers_data, None)
+    }
+
+    /// Like [`Self::new`], but for a reader with one or more slots that reports which
+    /// slot a request is for and which cards were reset.
+    pub fn with_slots(
+        allocator: &'bus UsbBusAllocator<Bus>,
+        request_pipe: Requester<'pipe, N>,
+        card_issuers_data: Option<&[u8]>,
+        slots: Slots,
+    ) -> Self {
+        Self::build(allocator, request_pipe, card_issuers_data, Some(slots))
+    }
+
+    fn build(
+        allocator: &'bus UsbBusAllocator<Bus>,
+        request_pipe: Requester<'pipe, N>,
+        card_issuers_data: Option<&[u8]>,
+        slots: Option<Slots>,
+    ) -> Self {
         let read = allocator.bulk(PACKET_SIZE as _);
         let write = allocator.bulk(PACKET_SIZE as _);
         // TODO: Add interrupt endpoint, so PC/SC does not
@@ -45,7 +65,7 @@ where
         // PROBLEM: We don't have enough endpoints on the peripheral :/
         // (USBHS should have one more)
         // let interrupt = allocator.interrupt(8 as _, 32);
-        let pipe = Pipe::new(write, request_pipe, card_issuers_data);
+        let pipe = Pipe::new(write, request_pipe, card_issuers_data, slots);
         let interface_number = allocator.interface();
         let string_index = allocator.string();
         Self {
@@ -94,7 +114,9 @@ where
             TransferMode::Bulk as u8,
             Some(self.string_index),
         )?;
-        writer.write(FUNCTIONAL_INTERFACE, &FUNCTIONAL_INTERFACE_DESCRIPTOR)?;
+        let mut descriptor = FUNCTIONAL_INTERFACE_DESCRIPTOR;
+        descriptor[MAX_SLOT_INDEX_OFFSET] = self.pipe.slot_count() - 1;
+        writer.write(FUNCTIONAL_INTERFACE, &descriptor)?;
         writer.endpoint(&self.pipe.write).ok();
         writer.endpoint(&self.read).ok();
         // writer.endpoint(&self.interrupt).ok();
@@ -103,6 +125,10 @@ where
 
     fn get_string(&self, index: StringIndex, _lang_id: u16) -> Option<&str> {
         (self.string_index == index).then_some(FUNCTIONAL_INTERFACE_STRING)
+    }
+
+    fn reset(&mut self) {
+        self.pipe.bus_reset();
     }
 
     #[inline(never)]

@@ -20,4 +20,5 @@ mod types;
 // pub mod piv;
 
 pub use class::Ccid;
+pub use pipe::Slots;
 pub use types::Status;

@@ -22,6 +22,10 @@
 #         reflashed. No log-defmt (a real key has no JTAG/RTT to read it).
 #     dev / devel  hacker feature set, no buttons   → app-dev.bin
 #
+#   MULTICARD — six OpenPGP cards in six reader slots, without PIV and ML-DSA:
+#     multicard      real solo2, PRINCE           → app-multicard.bin
+#     multicard-evk  EVK                          → app-multicard-evk.bin
+#
 #   Described in the flash-solo-boards skill but intentionally NOT targets here — internal /
 #   ad hoc, build by hand (ask if you need one):
 #     secure-dev   secure feature set + no-buttons.
@@ -60,7 +64,12 @@ HACKER_EVK := $(EVK_BASE),hacker
 # ROM bootloader and reflash unattended. No log-defmt (a real key has no JTAG/RTT).
 DEV        := board-solo2,no-buttons,hacker
 
-.PHONY: build-secure build-hacker build-secure-evk build-hacker-evk evk \
+# PIV and ML-DSA-44 are left out to keep enough stack.
+MULTICARD_APPS := admin-app,fido-authenticator,ndef-app,oath,multicard
+MULTICARD      := board-solo2,$(MULTICARD_APPS)
+MULTICARD_EVK  := $(EVK_BASE),$(MULTICARD_APPS)
+
+.PHONY: build-multicard build-multicard-evk build-secure build-hacker build-secure-evk build-hacker-evk evk \
         build-dev build-devel
 
 # ── Products (PRINCE, buttons, real solo2) ───────────────────────────────────
@@ -79,6 +88,13 @@ build-hacker-evk:
 
 # `evk` alone == hacker-evk
 evk: build-hacker-evk
+
+# ── Multicard ────────────────────────────────────────────────────────────────
+build-multicard:
+	$(call build_fw,multicard,$(MULTICARD) --no-default-features)
+
+build-multicard-evk:
+	$(call build_fw,multicard-evk,$(MULTICARD_EVK) --no-default-features)
 
 # ── Dev (real solo2, PRINCE on, no buttons → auto-reflashable) ────────────────
 build-dev:

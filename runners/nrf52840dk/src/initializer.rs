@@ -8,7 +8,7 @@
 
 use core::fmt::Write;
 
-use apdu_dispatch::dispatch::ApduDispatch;
+use apdu_dispatch::dispatch::{ApduDispatch, Session};
 use apdu_dispatch::interchanges as apdu_interchanges;
 use ctaphid_dispatch::{Channel as CtapChannel, DefaultDispatch as CtaphidDispatchDefault};
 use interchange::Channel;
@@ -19,7 +19,7 @@ use nrf52840_hal::{
     usbd::{UsbPeripheral, Usbd},
 };
 use nrf52840_pac::POWER;
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 use usb_device::{
     bus::UsbBusAllocator,
     device::{UsbDevice, UsbDeviceBuilder, UsbVidPid},
@@ -143,7 +143,8 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     static USB_APDU_CHANNEL: apdu_dispatch::interchanges::Channel = Channel::new();
     let (nfc_apdu_rq, nfc_apdu_rp) = NFC_APDU_CHANNEL.split().unwrap();
     let (usb_apdu_rq, usb_apdu_rp) = USB_APDU_CHANNEL.split().unwrap();
-    let apdu_dispatch = ApduDispatch::new(usb_apdu_rp, nfc_apdu_rp);
+    static APDU_SESSIONS: ConstStaticCell<[Session; 1]> = ConstStaticCell::new([Session::new()]);
+    let apdu_dispatch = ApduDispatch::new(usb_apdu_rp, nfc_apdu_rp, APDU_SESSIONS.take());
 
     // Brings up libnfc_t4t.a (`nfc_t4t_setup` + `nfc_t4t_emulation_start`).
     // The returned handle is zero-sized — all NFC state lives inside the

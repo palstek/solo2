@@ -97,6 +97,8 @@ develop-provisioner = ["develop", "provisioner-app"]
 develop-secrets     = ["develop", "oath"]
 opcard              = ["dep:opcard"]
 develop-opcard      = ["develop", "opcard"]
+# Six OpenPGP cards, each in its own CCID slot. Slot 0 also has all other apps.
+multicard           = ["opcard", "solo-apps/multicard"]
 
 # Do not use encryption for the filesystem
 no-encrypted-storage = []

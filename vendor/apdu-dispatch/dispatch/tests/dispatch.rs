@@ -215,8 +215,12 @@ fn run_apdus(apdu_response_pairs: &[&[u8]]) {
         .split()
         .expect("could not setup iso14443 ApduInterchange");
 
-    let mut apdu_dispatch =
-        apdu_dispatch::dispatch::ApduDispatch::new(contact_responder, contactless_responder);
+    let mut sessions = [apdu_dispatch::dispatch::Session::new()];
+    let mut apdu_dispatch = apdu_dispatch::dispatch::ApduDispatch::new(
+        contact_responder,
+        contactless_responder,
+        &mut sessions,
+    );
     Delogger::flush();
 
     let mut app0 = PanicApp {};
@@ -1102,8 +1106,12 @@ fn check_stack_burden() {
         .split()
         .expect("could not setup iso14443 ApduInterchange");
 
-    let mut apdu_dispatch =
-        apdu_dispatch::dispatch::ApduDispatch::new(contact_responder, contactless_responder);
+    let mut sessions = [apdu_dispatch::dispatch::Session::new()];
+    let mut apdu_dispatch = apdu_dispatch::dispatch::ApduDispatch::new(
+        contact_responder,
+        contactless_responder,
+        &mut sessions,
+    );
 
     let mut app1 = TestApp1 {};
 

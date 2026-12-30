@@ -8,6 +8,10 @@
 //!
 //! Apps need to implement the App trait to be managed.
 //!
+//! The contact interface may have several slots, each acting as a card of its own with its own
+//! [`Session`].  Slot 0 shares its session and its apps with the contactless interface.
+
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use crate::response::SIZE as ResponseSize;
 use crate::App;
@@ -74,16 +78,64 @@ impl ApduBuffer {
     }
 }
 
-pub struct ApduDispatch<'pipe> {
+/// State of one card: the selected app and the APDU chaining buffers.
+pub struct Session {
     // or currently_selected_aid, or...
     current_aid: Option<Aid>,
-    contact: Responder<'pipe>,
-    contactless: Responder<'pipe>,
     interface: Option<Interface>,
-
     buffer: ApduBuffer,
     response_len_expected: usize,
     was_request_chained: bool,
+}
+
+impl Session {
+    pub const fn new() -> Self {
+        Self {
+            current_aid: None,
+            interface: None,
+            buffer: ApduBuffer {
+                raw: RawApduBuffer::None,
+            },
+            response_len_expected: 0,
+            was_request_chained: false,
+        }
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Signals from a contact interface with slots, see `usbd_ccid::Slots`.
+#[derive(Copy, Clone)]
+pub struct ContactSlots {
+    /// Slot of the last request, written before the request is sent.
+    pub current: &'static AtomicU8,
+    /// Bitmask of slots whose card was powered on or off.
+    pub resets: &'static AtomicU32,
+}
+
+pub struct ApduDispatch<'pipe> {
+    contact: Responder<'pipe>,
+    contactless: Responder<'pipe>,
+    sessions: &'pipe mut [Session],
+    contact_slots: Option<ContactSlots>,
+    /// Slot of the request being handled.
+    slot: usize,
+}
+
+/// The apps reachable through the given slot.
+fn apps_for_slot<'a, 'b>(
+    slot: usize,
+    apps: &'a mut [&'b mut dyn App],
+    slot_apps: &'a mut [&'b mut dyn App],
+) -> &'a mut [&'b mut dyn App] {
+    match slot.checked_sub(1) {
+        None => apps,
+        Some(i) => slot_apps.get_mut(i..i + 1).unwrap_or_default(),
+    }
 }
 
 impl<'pipe> ApduDispatch<'pipe> {
@@ -104,17 +156,66 @@ impl<'pipe> ApduDispatch<'pipe> {
         }
     }
 
-    pub fn new(contact: Responder<'pipe>, contactless: Responder<'pipe>) -> Self {
+    /// `sessions` must hold one session per contact slot.
+    pub fn new(
+        contact: Responder<'pipe>,
+        contactless: Responder<'pipe>,
+        sessions: &'pipe mut [Session],
+    ) -> Self {
+        assert!(!sessions.is_empty());
         ApduDispatch {
-            current_aid: None,
             contact,
             contactless,
-            interface: None,
-            was_request_chained: false,
-            response_len_expected: 0,
-            buffer: ApduBuffer {
-                raw: RawApduBuffer::None,
-            },
+            sessions,
+            contact_slots: None,
+            slot: 0,
+        }
+    }
+
+    /// Use the slot information of the contact interface.
+    pub fn with_contact_slots(mut self, contact_slots: ContactSlots) -> Self {
+        self.contact_slots = Some(contact_slots);
+        self
+    }
+
+    fn session(&mut self) -> &mut Session {
+        &mut self.sessions[self.slot]
+    }
+
+    /// Reset the cards that were powered on or off: deselect the app, so that it drops
+    /// its security status, and forget partial APDUs.
+    fn handle_resets<'b>(
+        &mut self,
+        apps: &mut [&'b mut dyn App],
+        slot_apps: &mut [&'b mut dyn App],
+    ) {
+        let Some(contact_slots) = self.contact_slots else {
+            return;
+        };
+        let mut resets = contact_slots.resets.swap(0, Ordering::AcqRel);
+        if resets & 1 != 0
+            && self.sessions[0].interface == Some(Interface::Contactless)
+            && self.sessions[0].buffer.raw != RawApduBuffer::None
+        {
+            // A contactless transaction is in progress, reset the slot afterwards.
+            contact_slots.resets.fetch_or(1, Ordering::Release);
+            resets &= !1;
+        }
+        for (slot, session) in self.sessions.iter_mut().enumerate() {
+            if resets & (1 << slot) == 0 {
+                continue;
+            }
+            info!("reset of slot {}", slot);
+            if let Some(app) = Self::find_app(
+                session.current_aid.as_ref(),
+                apps_for_slot(slot, apps, slot_apps),
+            ) {
+                app.deselect();
+            }
+            session.current_aid = None;
+            session.interface = None;
+            session.buffer.raw = RawApduBuffer::None;
+            session.was_request_chained = false;
         }
     }
 
@@ -156,26 +257,26 @@ impl<'pipe> ApduDispatch<'pipe> {
         // iso 7816-4 5.1.1
         // check Apdu level chaining and buffer if necessary.
         if !command.class().chain().not_the_last() {
-            let is_chaining = matches!(self.buffer.raw, RawApduBuffer::Request(_));
+            let is_chaining = matches!(self.session().buffer.raw, RawApduBuffer::Request(_));
 
             if is_chaining {
-                self.buffer.request(command);
+                self.session().buffer.request(command);
 
                 // Response now needs to be chained.
-                self.was_request_chained = true;
+                self.session().was_request_chained = true;
                 info!("combined chained commands.");
 
                 RequestType::NewCommand(interface)
             } else {
-                if self.buffer.raw == RawApduBuffer::None {
-                    self.was_request_chained = false;
+                if self.session().buffer.raw == RawApduBuffer::None {
+                    self.session().was_request_chained = false;
                 }
                 let apdu_type = Self::apdu_type(command, interface);
                 match apdu_type {
                     // Keep buffer the same in case of GetResponse
                     RequestType::GetResponse => (),
                     // Overwrite for everything else.
-                    _ => self.buffer.request(command),
+                    _ => self.session().buffer.request(command),
                 }
                 apdu_type
             }
@@ -196,7 +297,7 @@ impl<'pipe> ApduDispatch<'pipe> {
 
             if !command.data().is_empty() {
                 info!("chaining {} bytes", command.data().len());
-                self.buffer.request(command);
+                self.session().buffer.request(command);
             }
 
             // Nothing for the application to consume yet.
@@ -235,6 +336,21 @@ impl<'pipe> ApduDispatch<'pipe> {
     #[inline(never)]
     fn check_for_request(&mut self) -> RequestType {
         if !self.busy() {
+            // Check to see if we have gotten a message, giving priority to contactless.
+            let (message, interface) = if let Some(message) = self.contactless.take_request() {
+                self.slot = 0;
+                (message, Interface::Contactless)
+            } else if let Some(message) = self.contact.take_request() {
+                let slot = self
+                    .contact_slots
+                    .map_or(0, |slots| slots.current.load(Ordering::Acquire));
+                // The interface only accepts slots it advertises.
+                self.slot = usize::from(slot).min(self.sessions.len() - 1);
+                (message, Interface::Contact)
+            } else {
+                return RequestType::None;
+            };
+
             // Between complete transactions (nothing buffered for an in-progress
             // chained response), release the interface lock so contact (CCID) and
             // contactless (NFC) can alternate. Without this, the first interface to
@@ -242,35 +358,28 @@ impl<'pipe> ApduDispatch<'pipe> {
             // blocks the other interface whenever both are active at once. The lock
             // is still held *within* a transaction (incl. APDU chaining) for correct
             // ISO7816 behavior; it is only released here when fully idle.
-            if matches!(self.buffer.raw, RawApduBuffer::None) {
-                self.interface = None;
+            let session = self.session();
+            if matches!(session.buffer.raw, RawApduBuffer::None) {
+                session.interface = None;
             }
-            // Check to see if we have gotten a message, giving priority to contactless.
-            let (message, interface) = if let Some(message) = self.contactless.take_request() {
-                (message, Interface::Contactless)
-            } else if let Some(message) = self.contact.take_request() {
-                (message, Interface::Contact)
-            } else {
-                return RequestType::None;
-            };
 
             let apdu;
 
-            if let Some(i) = self.interface {
+            if let Some(i) = self.session().interface {
                 if i != interface {
                     apdu = Err(Status::UnspecifiedNonpersistentExecutionError)
                 } else {
                     apdu = Self::parse_apdu::<{ interchanges::SIZE }>(&message);
                 }
             } else {
-                self.interface = Some(interface);
+                self.session().interface = Some(interface);
                 apdu = Self::parse_apdu::<{ interchanges::SIZE }>(&message);
             }
 
             // Parse the message as an APDU.
             match apdu {
                 Ok(command) => {
-                    self.response_len_expected = command.expected();
+                    self.session().response_len_expected = command.expected();
                     // The Apdu may be standalone or part of a chain.
                     self.buffer_chained_apdu_if_needed(command.as_view(), interface)
                 }
@@ -297,7 +406,7 @@ impl<'pipe> ApduDispatch<'pipe> {
     #[inline(never)]
     fn reply_error(&mut self, status: Status) {
         self.respond(status.into());
-        self.buffer.raw = RawApduBuffer::None;
+        self.session().buffer.raw = RawApduBuffer::None;
     }
 
     #[inline(never)]
@@ -307,14 +416,15 @@ impl<'pipe> ApduDispatch<'pipe> {
         // reply 61XX, and put the response in a buffer.
         // It is up to the reader to then send GetResponse
         // requests, to which we will return up to `Le` bytes at a time.
-        let (new_state, response) = match &mut self.buffer.raw {
+        let session = &mut self.sessions[self.slot];
+        let (new_state, response) = match &mut session.buffer.raw {
             RawApduBuffer::Request(_) | RawApduBuffer::None => {
                 info!("Unexpected GetResponse request.");
                 (RawApduBuffer::None, Status::UnspecifiedCheckingError.into())
             }
             RawApduBuffer::Response(res) => {
-                let max_response_len = self.response_len_expected.min(MAX_INTERCHANGE_DATA);
-                if self.was_request_chained || res.len() > max_response_len {
+                let max_response_len = session.response_len_expected.min(MAX_INTERCHANGE_DATA);
+                if session.was_request_chained || res.len() > max_response_len {
                     // Do not send more than the expected bytes
                     let boundary = max_response_len.min(res.len());
 
@@ -353,7 +463,7 @@ impl<'pipe> ApduDispatch<'pipe> {
                 }
             }
         };
-        self.buffer.raw = new_state;
+        self.session().buffer.raw = new_state;
         self.respond(response);
     }
 
@@ -363,7 +473,7 @@ impl<'pipe> ApduDispatch<'pipe> {
         match response {
             Ok(()) => {
                 info!("buffered the response of {} bytes.", data.len());
-                self.buffer.response(data);
+                self.session().buffer.response(data);
                 self.handle_reply();
             }
             Err(status) => {
@@ -386,27 +496,25 @@ impl<'pipe> ApduDispatch<'pipe> {
         // For PIV, "SELECT" is NOP if it was already selected, but this is
         // not necessarily the case for other apps
 
-        // if there is a selected app with a different AID, deselect it
+        let session = &mut self.sessions[self.slot];
+        let find = |aid: &Aid| apps.iter().position(|app| app.aid().matches(aid));
+        let (old, new) = (session.current_aid.as_ref().and_then(find), find(&aid));
 
-        // select specified app in any case
-        if let Some(app) = Self::find_app(Some(&aid), apps) {
+        if let Some(new) = new {
+            // if there is a different selected app, deselect it
+            if let Some(old) = old.filter(|old| *old != new) {
+                apps[old].deselect();
+            }
+
             info!("Selected app");
             let mut response = response::Data::new();
-            let result = match &self.buffer.raw {
+            let result = match &session.buffer.raw {
                 RawApduBuffer::Request(apdu) => {
-                    app.select(interface, apdu.as_view(), &mut response)
+                    apps[new].select(interface, apdu.as_view(), &mut response)
                 }
                 _ => panic!("Unexpected buffer state."),
             };
-
-            let old_aid = self.current_aid.replace(aid);
-            if let Some(old_aid) = old_aid {
-                if old_aid != aid {
-                    let app = Self::find_app(self.current_aid.as_ref(), apps).unwrap();
-                    // for now all apps will be happy with this.
-                    app.deselect();
-                }
-            }
+            session.current_aid = Some(aid);
 
             self.handle_app_response(&result, &response);
         } else {
@@ -419,8 +527,9 @@ impl<'pipe> ApduDispatch<'pipe> {
     fn handle_app_command(&mut self, apps: &mut [&mut dyn App], interface: Interface) {
         // if there is a selected app, send it the command
         let mut response = response::Data::new();
-        if let Some(app) = Self::find_app(self.current_aid.as_ref(), apps) {
-            let result = match &self.buffer.raw {
+        let session = &self.sessions[self.slot];
+        if let Some(app) = Self::find_app(session.current_aid.as_ref(), apps) {
+            let result = match &session.buffer.raw {
                 RawApduBuffer::Request(apdu) => app.call(interface, apdu.as_view(), &mut response),
                 _ => panic!("Unexpected buffer state."),
             };
@@ -432,8 +541,22 @@ impl<'pipe> ApduDispatch<'pipe> {
     }
 
     pub fn poll(&mut self, apps: &mut [&mut dyn App]) -> Option<Interface> {
+        self.poll_slots(apps, &mut [])
+    }
+
+    /// Like [`Self::poll`], for a contact interface with slots: `apps` are reachable through
+    /// slot 0 and contactless, `slot_apps[i]` is the only app of slot `i + 1`.
+    pub fn poll_slots<'b>(
+        &mut self,
+        apps: &mut [&'b mut dyn App],
+        slot_apps: &mut [&'b mut dyn App],
+    ) -> Option<Interface> {
+        // The interface signals a reset before it sends the next request.
+        self.handle_resets(apps, slot_apps);
+
         // Only take on one transaction at a time.
         let request_type = self.check_for_request();
+        let apps = apps_for_slot(self.slot, apps, slot_apps);
 
         // if there is a new request:
         // - if it's a select, handle appropriately
@@ -476,7 +599,7 @@ impl<'pipe> ApduDispatch<'pipe> {
     #[inline(never)]
     fn respond(&mut self, message: interchanges::Data) {
         debug!("<< {}", hex_str!(message.as_slice(), sep:""));
-        match self.interface.unwrap() {
+        match self.session().interface.unwrap() {
             Interface::Contactless => self.contactless.respond(message).expect("cant respond"),
             Interface::Contact => self.contact.respond(message).expect("cant respond"),
         }
