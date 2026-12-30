@@ -18,6 +18,8 @@ APP = 0x26000
 FILESYSTEM, FILESYSTEM_END = 0x80000, 0xED000
 BOOTLOADER = 0xF4000
 RAM = 0x20000000
+# The bootloader leaves SysTick at the lowest priority.
+SHPR3 = 0xE000ED20
 PATTERN = 0xA5
 
 
@@ -68,6 +70,7 @@ sysbus LoadBinary @{flash} {FILESYSTEM:#x}
 sysbus LoadELF @{firmware}
 sysbus.cpu VectorTableOffset {APP:#x}
 sysbus.cpu PerformanceInMips 64
+sysbus WriteDoubleWord {SHPR3:#x} {0xE0000000:#x}
 logLevel 3
 usbd Listen "{args.socket}" {args.touch == "accept"}
 """

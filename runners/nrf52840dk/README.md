@@ -46,7 +46,8 @@ builds an UF2 image for the UF2 bootloader of the dongle, with the features
 `board-apr,multicard`: six OpenPGP cards in six reader slots, no PIV, ML-DSA and NFC.
 
 > ⚠️ **For trying things out only.** The nRF52840 has no secure element, and the
-> readout protection of older chips can be bypassed with physical access.
+> readout protection of older chips can be bypassed with physical access. Anyone holding
+> the dongle can also install firmware that reads the flash.
 
 To flash it, hold the button behind the small hole while plugging in the dongle and
 copy `target/thumbv7em-none-eabihf/release/runner-nrf52840dk-apr.uf2` to the drive
@@ -64,6 +65,8 @@ flash if there is none or if the filesystem would overlap it: the LED blinks thr
 times, but no USB device appears.
 
 The button confirms touch requests; the LED is lit while one is pending.
+
+GnuPG reaches all six cards through `pcscd`, with `disable-ccid` in `scdaemon.conf`.
 
 ## Flash
 

@@ -25,16 +25,29 @@ mod initializer;
 mod nfct;
 mod types;
 
-/// The bootloader starts the app without a reset. Drop the interrupts it used.
+/// The bootloader starts the app without a reset. Undo what it leaves behind.
 #[cfg(feature = "board-apr")]
 #[cortex_m_rt::pre_init]
-unsafe fn disable_interrupts() {
+unsafe fn clean_up_after_bootloader() {
     let nvic = unsafe { &*cortex_m::peripheral::NVIC::PTR };
+    let scb = unsafe { &*cortex_m::peripheral::SCB::PTR };
+
+    // The bootloader sets this priority when it used USB to flash the app. Only a reset
+    // brings the USB peripheral back to its initial state, and clears the priority too.
+    if nvic.ipr[nrf52840_pac::Interrupt::USBD as usize].read() != 0 {
+        cortex_m::peripheral::SCB::sys_reset();
+    }
+
     for (enable, pending) in nvic.icer.iter().zip(&nvic.icpr) {
         unsafe {
             enable.write(u32::MAX);
             pending.write(u32::MAX);
         }
+    }
+    // The bootloader gives SysTick the lowest priority, but `Mono` has to preempt the
+    // trussed syscall while that waits for user presence.
+    for priority in &scb.shpr {
+        unsafe { priority.write(0) };
     }
 }
 
