@@ -13,8 +13,19 @@ path = "src/main.rs"
 default = ["board-dk", "ccid"]
 # Pick exactly one of these to target a board. Mutually exclusive — see
 # the compile_error! in src/board/mod.rs.
-board-dk    = []          # Nordic nRF52840-DK (PCA10056) dev board
-board-solo  = []          # SoloKeys USB custom board
+board-dk    = ["mldsa44", "piv"] # Nordic nRF52840-DK (PCA10056) dev board
+board-solo  = ["mldsa44", "piv"] # SoloKeys USB custom board
+# April Brother USB dongle: UF2 bootloader, app behind the SoftDevice, no NFC.
+# The bootloader leaves VTOR at the MBR. No room for ML-DSA and PIV.
+board-apr   = ["cortex-m-rt/set-vtor"]
+
+# ML-DSA-44 (CTAP 2.3). Needs a lot of stack and flash.
+mldsa44 = ["trussed/mldsa44", "trussed-core/mldsa44", "fido-authenticator/mldsa44"]
+
+piv = ["dep:piv-authenticator"]
+
+# Six OpenPGP cards, each in its own CCID slot. Slot 0 also has the other apps.
+multicard = ["ccid", "solo-apps/multicard"]
 
 # USB-CCID (contact smartcard) alongside CTAPHID. ON by default. CCID's USB
 # EasyDMA traffic contends with NFCT EasyDMA on the RAM bus, which makes NFC
@@ -69,10 +80,11 @@ nrf-nfc  .workspace = true
 
 # Trussed + storage + apps
 littlefs2                 .workspace = true
-# `mldsa44` (CTAP 2.3) is opt-in per runner — see workspace Cargo.toml.
-# DK has plenty of headroom; LPC55 doesn't fit it.
-trussed                   = { workspace = true, features = ["mldsa44"] }
-trussed-core              = { workspace = true, features = ["mldsa44"] }
+# C string functions for littlefs
+littlefs2-sys             .workspace = true
+tinyrlibc                 .workspace = true
+trussed                   .workspace = true
+trussed-core              .workspace = true
 trussed-staging           .workspace = true
 trussed-fs-info           .workspace = true
 trussed-hkdf              .workspace = true
@@ -82,11 +94,11 @@ trussed-hpke              .workspace = true
 trussed-wrap-key-to-file  .workspace = true
 trussed-auth              .workspace = true
 trussed-auth-backend      .workspace = true
-fido-authenticator        = { workspace = true, features = ["mldsa44"] }
+fido-authenticator        .workspace = true
 admin-app                 .workspace = true
 ndef-app                  .workspace = true
 secrets-app               .workspace = true
-piv-authenticator         .workspace = true
+piv-authenticator         = { workspace = true, optional = true }
 opcard                    .workspace = true
 # Multi-chain hardware-wallet app (Solana/Ethereum), Ledger-style HID. Optional
 # so a no-wallet DK build stays lean.

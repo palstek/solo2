@@ -1,10 +1,11 @@
 //! Board glue: trussed UserInterface + Syscall (shared); per-board pin
 //! defs + HAL handles live in [`dk`] / [`solo`] (compiled in via the
-//! `board-dk` / `board-solo` Cargo feature, mutually exclusive).
+//! `board-dk` / `board-solo` / `board-apr` Cargo feature, mutually exclusive).
 //!
-//! Buttons and the user-presence LED live in the idle loop, not the
+//! Buttons and the user-presence LED live in the `user_presence` task, not the
 //! `UserInterface`: `poll_buttons` latches a gesture and `refresh_up_led`
-//! lights LED4 while a sign or FIDO op waits for presence.
+//! lights the LED while a sign or FIDO op waits for presence. The task preempts
+//! the trussed service, which blocks during the wait.
 
 #[cfg(feature = "board-dk")]
 pub mod dk;
@@ -16,20 +17,30 @@ pub mod solo;
 #[cfg(feature = "board-solo")]
 pub use solo::{init, Buttons, Leds};
 
-#[cfg(all(feature = "board-dk", feature = "board-solo"))]
-compile_error!("`board-dk` and `board-solo` are mutually exclusive — pick one");
+#[cfg(feature = "board-apr")]
+pub mod apr;
+#[cfg(feature = "board-apr")]
+pub use apr::{init, Buttons, Leds};
 
-#[cfg(not(any(feature = "board-dk", feature = "board-solo")))]
-compile_error!("enable one of `board-dk` / `board-solo` (default = `board-dk`)");
+#[cfg(any(
+    all(feature = "board-dk", feature = "board-solo"),
+    all(feature = "board-dk", feature = "board-apr"),
+    all(feature = "board-solo", feature = "board-apr"),
+))]
+compile_error!("`board-dk`, `board-solo` and `board-apr` are mutually exclusive — pick one");
+
+#[cfg(not(any(feature = "board-dk", feature = "board-solo", feature = "board-apr")))]
+compile_error!("enable one of `board-dk` / `board-solo` / `board-apr` (default = `board-dk`)");
 
 use core::time::Duration;
 use cortex_m::peripheral::SCB;
-use trussed::platform::{consent, reboot, ui};
+use trussed::types::ui;
+use trussed_core::types::{consent, reboot};
 
 #[derive(Default)]
 pub struct Syscall;
 
-impl trussed::client::Syscall for Syscall {
+impl trussed::platform::Syscall for Syscall {
     #[inline]
     fn syscall(&mut self) {
         rtic::pend(nrf52840_pac::Interrupt::SWI0_EGU0);
@@ -51,11 +62,6 @@ pub enum Gesture {
 }
 
 const DEBOUNCE_MS: u32 = 30;
-/// Minimum spacing between cap-touch reads. Each `buttons.{left,right,
-/// explicit_deny}()` is a ~23 ms floating-pad read on the bare DK; `poll_buttons`
-/// runs every idle pass, so without throttling the reads would starve the
-/// idle/NFC loop. Cache the three booleans in between.
-const CAP_THROTTLE_MS: u32 = 50;
 
 pub struct GestureDetector {
     pending_started_ms: Option<u32>,
@@ -120,7 +126,7 @@ impl GestureDetector {
 
 // ── Latched button-gesture global ────────────────────────────────────────────
 //
-// The buttons live outside trussed's `UserInterface`: the idle loop polls them
+// The buttons live outside trussed's `UserInterface`: the `user_presence` task polls them
 // via `poll_buttons` and latches any committed Approve/Deny here. Both
 // consumers — `check_user_presence` (FIDO, called from trussed's UP loop) and
 // `confirm_user_present_non_blocking` (wallet) — drain it via `take_gesture`
@@ -161,7 +167,7 @@ fn take_gesture() -> Gesture {
 // UP_CONTROL override, the NFC field, and the latched button gesture). Both the
 // blocking trussed `check_user_presence` and the non-blocking
 // `confirm_user_present_non_blocking` wrap this; neither touches the LED — the
-// idle loop owns that (`refresh_up_led`).
+// `user_presence` task owns that (`refresh_up_led`).
 enum Presence {
     Grant(consent::Level),
     Deny,
@@ -198,34 +204,19 @@ fn read_presence() -> Presence {
     }
 }
 
-/// `now_ms` of the last cap-touch read (idle-loop throttle).
-static CAP_LAST_MS: AtomicU32 = AtomicU32::new(0);
-/// Cached (left, right, deny) cap-touch read between throttled reads.
-static CAP_CACHE: AtomicU8 = AtomicU8::new(0);
-
-use core::sync::atomic::AtomicU32;
-
-/// Idle-loop button poll: throttle the (~23 ms) cap-touch read to once per
-/// `CAP_THROTTLE_MS`, run the gesture detector, and latch any committed
-/// Approve/Deny. Cheap on the throttled passes (just an atomic compare).
+/// Poll the buttons and latch any committed Approve/Deny. Only does so while something
+/// waits for user presence, because a cap-touch read can take ~23 ms.
 pub fn poll_buttons(buttons: &Buttons, gesture: &mut GestureDetector, now_ms: u32) {
-    let last = CAP_LAST_MS.load(Ordering::Relaxed);
-    let (left, right, deny) = if now_ms.wrapping_sub(last) >= CAP_THROTTLE_MS {
-        let l = buttons.left();
-        let r = buttons.right();
-        let d = buttons.explicit_deny();
-        CAP_CACHE.store(
-            (l as u8) | ((r as u8) << 1) | ((d as u8) << 2),
-            Ordering::Relaxed,
-        );
-        CAP_LAST_MS.store(now_ms, Ordering::Relaxed);
-        (l, r, d)
-    } else {
-        let c = CAP_CACHE.load(Ordering::Relaxed);
-        (c & 1 != 0, c & 2 != 0, c & 4 != 0)
-    };
-    let g = gesture.poll(left, right, deny, now_ms);
-    latch_gesture(g);
+    if !is_waiting() {
+        *gesture = GestureDetector::new();
+        return;
+    }
+    latch_gesture(gesture.poll(
+        buttons.left(),
+        buttons.right(),
+        buttons.explicit_deny(),
+        now_ms,
+    ));
 }
 
 // ── Wallet consent: runner-driven, non-blocking user-presence ────────────────
@@ -236,7 +227,7 @@ pub fn poll_buttons(buttons: &Buttons, gesture: &mut GestureDetector, now_ms: u3
 // the wallet. This is the non-blocking analogue of `check_user_presence` for
 // the wallet path only (FIDO keeps using `check_user_presence`).
 //
-// A button gesture latched by the idle `poll_buttons` is consumed here too: an
+// A button gesture latched by `poll_buttons` is consumed here too: an
 // Approve grants, a Deny times out (same global as `check_user_presence`).
 #[cfg(feature = "wallet")]
 pub fn confirm_user_present_non_blocking(now_ms: u32) {
@@ -295,10 +286,10 @@ static CONSENT_START: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 #[unsafe(no_mangle)]
 pub static mut UP_CONTROL: u8 = 0;
 
-// ── UP-indicator LED, in the idle loop ───────────────────────────────────────
+// ── UP-indicator LED ─────────────────────────────────────────────────────────
 //
-// The idle loop owns the `Leds` and drives the "waiting for user presence" LED
-// each pass, ORing two sources: trussed's status (`UI_WAITING`, set in
+// The `user_presence` task owns the `Leds` and drives the "waiting for user presence"
+// LED, ORing two sources: trussed's status (`UI_WAITING`, set in
 // `set_status` for FIDO) and a wallet sign waiting
 // (`wallet_app::consent::is_up_requested()`). It lives here, not in
 // `UserInterface`, because a wallet sign waits via the runner-driven signal and
@@ -307,10 +298,10 @@ pub static mut UP_CONTROL: u8 = 0;
 /// True when trussed wants the UP indicator on (set in `set_status`).
 static UI_WAITING: AtomicBool = AtomicBool::new(false);
 
-/// Idle-loop UP-LED refresh: on when trussed is waiting (`UI_WAITING`) or a
-/// wallet sign is waiting (`is_up_requested`), else off. Cheap (atomic loads).
-pub fn refresh_up_led(leds: &mut Leds) {
-    let waiting = UI_WAITING.load(Ordering::Relaxed) || {
+/// True while trussed (`UI_WAITING`) or a wallet sign (`is_up_requested`) waits for
+/// user presence.
+pub fn is_waiting() -> bool {
+    UI_WAITING.load(Ordering::Relaxed) || {
         #[cfg(feature = "wallet")]
         {
             wallet_app::consent::is_up_requested()
@@ -319,8 +310,12 @@ pub fn refresh_up_led(leds: &mut Leds) {
         {
             false
         }
-    };
-    leds.set_brightness(if waiting { 255 } else { 0 });
+    }
+}
+
+/// UP-LED refresh: on while waiting for user presence.
+pub fn refresh_up_led(leds: &mut Leds) {
+    leds.set_brightness(if is_waiting() { 255 } else { 0 });
 }
 
 // ── Trussed UserInterface ────────────────────────────────────────────────────
@@ -360,12 +355,13 @@ impl trussed::platform::UserInterface for UserInterface {
 
     fn set_status(&mut self, status: ui::Status) {
         self.status = status;
-        // Record trussed's wish for the UP indicator; the idle loop
-        // (`refresh_up_led`) drives the LED, since the `Leds` live there.
-        UI_WAITING.store(
-            matches!(status, ui::Status::WaitingForUserPresence),
-            Ordering::Relaxed,
-        );
+        let waiting = matches!(status, ui::Status::WaitingForUserPresence);
+        if waiting {
+            // A gesture from before the request is no consent.
+            take_gesture();
+        }
+        // Makes the `user_presence` task poll the buttons and light the LED.
+        UI_WAITING.store(waiting, Ordering::Release);
     }
 
     fn status(&self) -> ui::Status {

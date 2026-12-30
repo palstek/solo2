@@ -17,7 +17,7 @@
 use crate::cap_touch::CapTouchPad;
 use embedded_hal::digital::v2::{InputPin, OutputPin};
 use nrf52840_hal::gpio::{p0, Input, Level, Output, Pin, PullUp, PushPull};
-use nrf52840_pac::P0;
+use nrf52840_pac::{P0, P1};
 
 /// LEDs on the DK.
 /// Active-low: pin LOW = LED on. led4 is software-toggled by trussed
@@ -68,7 +68,7 @@ impl Buttons {
 /// Cap-touch pins (P0.03, P0.04) are NOT claimed via the HAL — the driver
 /// pokes `PIN_CNF[N]` directly on every measurement. Don't also `into_*`
 /// them here or the HAL type-state will fight the driver.
-pub fn init(p0_periph: P0) -> (Leds, Buttons) {
+pub fn init(p0_periph: P0, _p1: P1) -> (Leds, Buttons) {
     let parts = p0::Parts::new(p0_periph);
 
     // LED1, LED2 parked off (drop their handles — pins stay HIGH = off).

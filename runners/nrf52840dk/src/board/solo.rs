@@ -17,7 +17,7 @@
 use crate::cap_touch::CapTouchPad;
 use embedded_hal::digital::v2::OutputPin;
 use nrf52840_hal::gpio::{p0, Level, Output, Pin, PushPull};
-use nrf52840_pac::P0;
+use nrf52840_pac::{P0, P1};
 
 /// Single-LED driver for the Solo's P0.03 LED. Active-high: pin HIGH = on.
 /// Software-toggled — see board/dk.rs for why we dropped hardware PWM.
@@ -55,7 +55,7 @@ impl Buttons {
 
 /// Cap-touch pins (P0.02, P0.31) are NOT claimed via the HAL — the driver
 /// pokes `PIN_CNF[N]` directly. Calibrates baselines untouched.
-pub fn init(p0_periph: P0) -> (Leds, Buttons) {
+pub fn init(p0_periph: P0, _p1: P1) -> (Leds, Buttons) {
     let parts = p0::Parts::new(p0_periph);
 
     let mut leds = Leds {

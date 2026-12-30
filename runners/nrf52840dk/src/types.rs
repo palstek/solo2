@@ -1,6 +1,7 @@
 //! Trussed platform + apps wiring for the nRF52840-DK runner.
 //!
-//! Default app set: admin, fido, ndef, secrets, piv, opcard.
+//! Default app set: admin, fido, ndef, secrets, piv, opcard. `multicard` has six
+//! opcards.
 
 /// Pack `CARGO_PKG_VERSION_*` into the same u32 layout the LPC55 runner uses
 /// for `firmware_version` (CTAP 2.1 §6.4 0x0E): `(major << 22) | (minor << 6)
@@ -28,9 +29,9 @@ use generic_array::typenum::{U128, U8};
 use littlefs2::const_ram_storage;
 use nrf52840_hal::rng::Rng;
 use trussed::client::MultiplexedClient;
-use trussed::interrupt::InterruptFlag;
 use trussed::platform;
 use trussed::store::DynFilesystem;
+use trussed_core::{types::Location, InterruptFlag};
 
 use crate::board::{Syscall, UserInterface};
 use crate::dispatch::Dispatch;
@@ -50,7 +51,11 @@ impl admin_app::Reboot for Reboot {
     /// (USB CDC) mode if it sees it. The register is in retained RAM, so it
     /// survives the soft reset.
     fn reboot_to_firmware_update() -> ! {
+        #[cfg(not(feature = "board-apr"))]
         const BOOTLOADER_DFU_START: u8 = 0xB1;
+        // DFU_MAGIC_UF2_RESET of the Adafruit bootloader
+        #[cfg(feature = "board-apr")]
+        const BOOTLOADER_DFU_START: u8 = 0x57;
         unsafe {
             (*nrf52840_pac::POWER::PTR)
                 .gpregret
@@ -91,6 +96,9 @@ pub struct RunnerStore {
     efs: &'static dyn DynFilesystem,
     vfs: &'static dyn DynFilesystem,
 }
+
+// `&dyn DynFilesystem` is not auto-Send; the store is only ever used from one core.
+unsafe impl Send for RunnerStore {}
 
 impl RunnerStore {
     pub fn new(
@@ -160,8 +168,20 @@ pub type AdminApp =
 pub type FidoApp = fido_authenticator::Authenticator<fido_authenticator::Conforming, TrussedClient>;
 pub type NdefApp = ndef_app::App<TrussedClient>;
 pub type SecretsApp = secrets_app::Authenticator<TrussedClient>;
+#[cfg(feature = "piv")]
 pub type PivApp = piv_authenticator::Authenticator<TrussedClient>;
 pub type OpcardApp = opcard::Card<TrussedClient>;
+
+/// Slots of the CCID reader. Each slot has its own OpenPGP card.
+pub const CCID_SLOTS: usize = if cfg!(feature = "multicard") { 6 } else { 1 };
+const OPCARD_PATHS: [&littlefs2::path::Path; 6] = [
+    littlefs2::path!("opcard"),
+    littlefs2::path!("opcard2"),
+    littlefs2::path!("opcard3"),
+    littlefs2::path!("opcard4"),
+    littlefs2::path!("opcard5"),
+    littlefs2::path!("opcard6"),
+];
 
 // ── Wallet app (kept OUTSIDE `Apps`; its sign blocks on user presence) ────────
 #[cfg(feature = "wallet")]
@@ -207,8 +227,10 @@ use ctaphid_dispatch::app::App as CtaphidApp;
 static ADMIN_INTERRUPT: InterruptFlag = InterruptFlag::new();
 static FIDO_INTERRUPT: InterruptFlag = InterruptFlag::new();
 static SECRETS_INTERRUPT: InterruptFlag = InterruptFlag::new();
+#[cfg(feature = "piv")]
 static PIV_INTERRUPT: InterruptFlag = InterruptFlag::new();
-static OPCARD_INTERRUPT: InterruptFlag = InterruptFlag::new();
+static OPCARD_INTERRUPTS: [InterruptFlag; CCID_SLOTS] =
+    [const { InterruptFlag::new() }; CCID_SLOTS];
 static NDEF_INTERRUPT: InterruptFlag = InterruptFlag::new();
 #[cfg(feature = "wallet")]
 static WALLET_INTERRUPT: InterruptFlag = InterruptFlag::new();
@@ -224,8 +246,11 @@ pub fn interrupt_all_apps() {
     ADMIN_INTERRUPT.interrupt();
     FIDO_INTERRUPT.interrupt();
     SECRETS_INTERRUPT.interrupt();
+    #[cfg(feature = "piv")]
     PIV_INTERRUPT.interrupt();
-    OPCARD_INTERRUPT.interrupt();
+    for interrupt in &OPCARD_INTERRUPTS {
+        interrupt.interrupt();
+    }
     NDEF_INTERRUPT.interrupt();
     #[cfg(feature = "wallet")]
     WALLET_INTERRUPT.interrupt();
@@ -275,8 +300,9 @@ pub struct Apps {
     pub fido: FidoApp,
     pub ndef: NdefApp,
     pub secrets: SecretsApp,
+    #[cfg(feature = "piv")]
     pub piv: PivApp,
-    pub opcard: OpcardApp,
+    pub opcards: &'static mut heapless::Vec<OpcardApp, CCID_SLOTS>,
 }
 
 impl Apps {
@@ -290,10 +316,8 @@ impl Apps {
         );
         // Load the persisted DeviceConfig (usb vid/pid/strings) so a SET_CONFIG
         // survives reboot; fall back to defaults on any error.
-        let mut admin_fs = trussed::store::filestore::ClientFilestore::new(
-            littlefs2::path!("admin").into(),
-            store,
-        );
+        let mut admin_fs =
+            trussed::store::ClientFilestore::new(littlefs2::path!("admin").into(), store);
         let admin = AdminApp::load_config(
             admin_client,
             &mut admin_fs,
@@ -347,7 +371,7 @@ impl Apps {
         let secrets = SecretsApp::new(
             secrets_client,
             secrets_app::Options::new(
-                trussed::types::Location::Internal,
+                Location::Internal,
                 0, // custom_status_reverse_hotp_success
                 1, // custom_status_reverse_hotp_error
                 [uuid[0], uuid[1], uuid[2], uuid[3]],
@@ -355,38 +379,52 @@ impl Apps {
             ),
         );
 
-        let piv_client = make_client(
-            client_tag::PIV,
-            littlefs2::path!("piv"),
-            trussed,
-            Some(&PIV_INTERRUPT),
-            &solo_apps::client::PIV_BACKENDS,
-        );
+        #[cfg(feature = "piv")]
         let piv = PivApp::new(
-            piv_client,
-            piv_authenticator::Options::default().storage(trussed::types::Location::Internal),
+            make_client(
+                client_tag::PIV,
+                littlefs2::path!("piv"),
+                trussed,
+                Some(&PIV_INTERRUPT),
+                &solo_apps::client::PIV_BACKENDS,
+            ),
+            piv_authenticator::Options::default().storage(Location::Internal),
         );
 
-        let opcard_client = make_client(
-            client_tag::OPCARD,
-            littlefs2::path!("opcard"),
-            trussed,
-            Some(&OPCARD_INTERRUPT),
-            &solo_apps::client::PIV_BACKENDS,
-        );
-        let opcard = {
+        // Built in place: the init stack has no room for several cards.
+        static OPCARDS: static_cell::ConstStaticCell<heapless::Vec<OpcardApp, CCID_SLOTS>> =
+            static_cell::ConstStaticCell::new(heapless::Vec::new());
+        let opcards = OPCARDS.take();
+        for slot in 0..CCID_SLOTS {
+            let tag = match slot.checked_sub(1) {
+                None => client_tag::OPCARD,
+                Some(extra) => client_tag::EXTRA_OPCARDS + extra as u8,
+            };
+            let client = make_client(
+                tag,
+                OPCARD_PATHS[slot],
+                trussed,
+                Some(&OPCARD_INTERRUPTS[slot]),
+                &solo_apps::client::PIV_BACKENDS,
+            );
             let mut opts = opcard::Options::default();
-            opts.storage = trussed::types::Location::Internal;
-            OpcardApp::new(opcard_client, opts)
-        };
+            opts.storage = Location::Internal;
+            #[cfg(feature = "multicard")]
+            {
+                // GnuPG tells cards apart by serial number. The last digit is the card.
+                opts.serial = [uuid[0], uuid[1], uuid[2], (uuid[3] << 4) | (slot as u8 + 1)];
+            }
+            opcards.push(OpcardApp::new(client, opts)).ok().unwrap();
+        }
 
         Self {
             admin,
             fido,
             ndef,
             secrets,
+            #[cfg(feature = "piv")]
             piv,
-            opcard,
+            opcards,
         }
     }
 
@@ -399,7 +437,8 @@ impl Apps {
         f(&mut [&mut self.admin, &mut self.fido, &mut self.secrets])
     }
 
-    /// Apps that handle APDUs over CCID/NFC. More specific AIDs first.
+    /// Calls `f` with the apps that handle APDUs over CCID slot 0 and NFC, more specific
+    /// AIDs first, and with the apps of the other CCID slots.
     ///
     /// `secrets` (Yubico OATH AID `A0 00 00 05 27 21 01`) is intentionally
     /// omitted from the NFC slate: some phone NFC stacks match it before
@@ -408,14 +447,23 @@ impl Apps {
     #[inline(never)]
     pub fn apdu_dispatch<F, T>(&mut self, f: F) -> T
     where
-        F: FnOnce(&mut [&mut dyn ApduApp]) -> T,
+        F: for<'b> FnOnce(&mut [&'b mut dyn ApduApp], &mut [&'b mut dyn ApduApp]) -> T,
     {
-        f(&mut [
-            &mut NdefFidoGate::<NrfNfcClock, _>::new(&mut self.ndef),
-            &mut self.piv,
-            &mut self.opcard,
-            &mut FidoNdefStamp::<NrfNfcClock, _>::new(&mut self.fido),
-            &mut self.admin,
-        ])
+        let (opcard, other_opcards) = self.opcards.split_first_mut().unwrap();
+        let mut slot_apps: heapless::Vec<&mut dyn ApduApp, CCID_SLOTS> = heapless::Vec::new();
+        for opcard in other_opcards {
+            slot_apps.push(opcard).ok().unwrap();
+        }
+        f(
+            &mut [
+                &mut NdefFidoGate::<NrfNfcClock, _>::new(&mut self.ndef),
+                #[cfg(feature = "piv")]
+                &mut self.piv,
+                opcard,
+                &mut FidoNdefStamp::<NrfNfcClock, _>::new(&mut self.fido),
+                &mut self.admin,
+            ],
+            &mut slot_apps,
+        )
     }
 }

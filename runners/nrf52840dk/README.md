@@ -36,6 +36,35 @@ so building with `-p` from the workspace root will fail.)
 The output ELF lands at `target/thumbv7em-none-eabihf/release/runner-nrf52840dk`
 (no `.elf` extension — cargo names the binary after the package).
 
+## April Brother USB dongle with six OpenPGP cards
+
+```
+make build-apr
+```
+
+builds an UF2 image for the UF2 bootloader of the dongle, with the features
+`board-apr,multicard`: six OpenPGP cards in six reader slots, no PIV, ML-DSA and NFC.
+
+> ⚠️ **For trying things out only.** The nRF52840 has no secure element, and the
+> readout protection of older chips can be bypassed with physical access.
+
+To flash it, hold the button behind the small hole while plugging in the dongle and
+copy `target/thumbv7em-none-eabihf/release/runner-nrf52840dk-apr.uf2` to the drive
+that appears. Any other UF2 firmware can be installed the same way later.
+
+| Region | Content |
+|---|---|
+| `0x00000`–`0x26000` | MBR and SoftDevice, untouched |
+| `0x26000`–`0x80000` | firmware |
+| `0x80000`–`0xED000` | littlefs with keys and settings |
+| `0xF4000`– | bootloader |
+
+At boot the firmware looks up the bootloader address. It stops without writing to the
+flash if there is none or if the filesystem would overlap it: the LED blinks three
+times, but no USB device appears.
+
+The button confirms touch requests; the LED is lit while one is pending.
+
 ## Flash
 
 You need a J-Link probe (the DK has one onboard) and `JLinkExe`.

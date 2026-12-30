@@ -10,15 +10,33 @@
 
 use defmt_rtt as _;
 use panic_halt as _;
+// C string functions for littlefs
+use tinyrlibc as _;
 
 mod board;
+#[cfg(not(feature = "board-apr"))]
 mod cap_touch;
 mod device_config;
 mod dispatch;
 mod flash;
 mod initializer;
+// The April Brother dongle has no antenna, NFC is never started there.
+#[cfg_attr(feature = "board-apr", allow(dead_code))]
 mod nfct;
 mod types;
+
+/// The bootloader starts the app without a reset. Drop the interrupts it used.
+#[cfg(feature = "board-apr")]
+#[cortex_m_rt::pre_init]
+unsafe fn disable_interrupts() {
+    let nvic = unsafe { &*cortex_m::peripheral::NVIC::PTR };
+    for (enable, pending) in nvic.icer.iter().zip(&nvic.icpr) {
+        unsafe {
+            enable.write(u32::MAX);
+            pending.write(u32::MAX);
+        }
+    }
+}
 
 // HardFault diagnostic handler. Logs the stacked exception frame +
 // fault-status registers via defmt RTT, then halts. Replaces the
@@ -64,7 +82,7 @@ use ctaphid_dispatch::DEFAULT_MESSAGE_SIZE as CTAPHID_MESSAGE_SIZE;
 // nRF52840 high-frequency clock is 64 MHz; SysTick runs from it.
 const SYSTICK_FREQ_HZ: u32 = 64_000_000;
 
-#[rtic::app(device = nrf52840_pac, peripherals = true, dispatchers = [SWI3_EGU3, SWI4_EGU4])]
+#[rtic::app(device = nrf52840_pac, peripherals = true, dispatchers = [SWI3_EGU3, SWI4_EGU4, SWI5_EGU5])]
 mod app {
     use super::SYSTICK_FREQ_HZ;
     use rtic_monotonics::systick::prelude::*;
@@ -107,21 +125,25 @@ mod app {
         // UTM, where the Linux hidapi timeout is tighter than
         // macOS's.
         ctaphid_keepalive_sender: Sender<'static, Milliseconds, 1>,
+        // Same for CCID: the host gives up on a command after a few seconds
+        // unless it gets time extension requests.
+        ccid_wait_extension_sender: Sender<'static, Milliseconds, 1>,
     }
 
     #[local]
     struct Local {
         power: POWER,
         ctaphid_keepalive_receiver: Receiver<'static, Milliseconds, 1>,
-        // Buttons hoisted out of trussed's UserInterface: the idle loop polls
+        ccid_wait_extension_receiver: Receiver<'static, Milliseconds, 1>,
+        // Buttons hoisted out of trussed's UserInterface: `user_presence` polls
         // them via `board::poll_buttons` and latches gestures into a global
         // that both `check_user_presence` (FIDO) and `confirm_user_present_non_blocking` (wallet)
-        // consume. Owned exclusively by idle, so plain Local (no lock).
+        // consume. Owned exclusively by `user_presence`, so plain Local (no lock).
         buttons: crate::board::Buttons,
         gesture: crate::board::GestureDetector,
-        // UP-indicator LEDs hoisted out of trussed's UserInterface: the idle
-        // loop drives them via `board::refresh_up_led` (ORing trussed status
-        // and a waiting wallet sign). Owned exclusively by idle, so plain Local.
+        // UP-indicator LEDs hoisted out of trussed's UserInterface: `user_presence`
+        // drives them via `board::refresh_up_led` (ORing trussed status and a
+        // waiting wallet sign).
         leds: crate::board::Leds,
     }
 
@@ -134,7 +156,11 @@ mod app {
         let board = init_board(ctx.device);
 
         let (ctaphid_keepalive_sender, ctaphid_keepalive_receiver) = make_channel!(Milliseconds, 1);
+        let (ccid_wait_extension_sender, ccid_wait_extension_receiver) =
+            make_channel!(Milliseconds, 1);
         ctaphid_keepalive::spawn().unwrap();
+        ccid_wait_extension::spawn().unwrap();
+        user_presence::spawn().unwrap();
         ndef_clock::spawn().unwrap();
 
         (
@@ -150,10 +176,12 @@ mod app {
                 wallet_hid: board.wallet_hid,
                 wallet: board.wallet,
                 ctaphid_keepalive_sender,
+                ccid_wait_extension_sender,
             },
             Local {
                 power: board.power,
                 ctaphid_keepalive_receiver,
+                ccid_wait_extension_receiver,
                 buttons: board.buttons,
                 gesture: crate::board::GestureDetector::new(),
                 leds: board.leds,
@@ -164,32 +192,18 @@ mod app {
     /// Idle: drain NFC + APDU + CTAPHID + USB. The contactless drain also
     /// runs in a separate `nfc_drain` task so reader reads don't have to
     /// wait for the idle loop to come around.
-    #[idle(shared = [apps, ctaphid_dispatch, apdu_dispatch, nfc_apdu_rq, usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender], local = [buttons, gesture, leds])]
+    #[idle(shared = [apps, ctaphid_dispatch, apdu_dispatch, nfc_apdu_rq, usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender, #[cfg(feature = "ccid")] ccid_wait_extension_sender])]
     fn idle(mut ctx: idle::Context) -> ! {
         loop {
-            // Poll the hoisted buttons every pass and latch any committed
-            // gesture into the global consumed by `check_user_presence` (FIDO)
-            // and `confirm_user_present_non_blocking` (wallet). Cheap except the throttled cap-touch
-            // read. Runs regardless of `wallet` — FIDO needs fresh gestures too.
-            {
-                use rtic_monotonics::Monotonic;
-                let now_ms = crate::app::Mono::now().duration_since_epoch().to_millis();
-                crate::board::poll_buttons(ctx.local.buttons, ctx.local.gesture, now_ms);
-            }
-
-            // Drive the UP/"waiting" LED: on when trussed is waiting (FIDO) or
-            // a wallet sign is waiting. Cheap (atomic loads + one GPIO write).
-            crate::board::refresh_up_led(ctx.local.leds);
-
             // Run the contactless drain inline once per loop too, in
             // case nfc_drain raced and an APDU is sitting in the
             // mailbox without an IRQ pending it.
             ctx.shared.nfc_apdu_rq.lock(nfct::fido_poll);
 
             let _ = ctx.shared.apps.lock(|apps| {
-                ctx.shared
-                    .apdu_dispatch
-                    .lock(|disp| apps.apdu_dispatch(|app_slice| disp.poll(app_slice)))
+                ctx.shared.apdu_dispatch.lock(|disp| {
+                    apps.apdu_dispatch(|apps, slot_apps| disp.poll_slots(apps, slot_apps))
+                })
             });
 
             #[cfg(feature = "ccid")]
@@ -254,10 +268,18 @@ mod app {
                     .ctaphid_keepalive_sender
                     .lock(|s| s.try_send(ms).ok());
             }
+            #[cfg(feature = "ccid")]
+            if let usbd_ccid::Status::ReceivedData(ms) =
+                ctx.shared.ccid.lock(|ccid| ccid.did_start_processing())
+            {
+                ctx.shared
+                    .ccid_wait_extension_sender
+                    .lock(|s| s.try_send(ms).ok());
+            }
         }
     }
 
-    #[task(binds = USBD, priority = 6, shared = [usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender])]
+    #[task(binds = USBD, priority = 6, shared = [usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender, #[cfg(feature = "ccid")] ccid_wait_extension_sender])]
     fn on_usb(mut ctx: on_usb::Context) {
         let ka_status = ctx.shared.usbd.lock(|usbd| {
             ctx.shared.ctaphid.lock(|ctaphid| {
@@ -285,6 +307,48 @@ mod app {
             ctx.shared
                 .ctaphid_keepalive_sender
                 .lock(|s| s.try_send(ms).ok());
+        }
+        #[cfg(feature = "ccid")]
+        if let usbd_ccid::Status::ReceivedData(ms) =
+            ctx.shared.ccid.lock(|ccid| ccid.did_start_processing())
+        {
+            ctx.shared
+                .ccid_wait_extension_sender
+                .lock(|s| s.try_send(ms).ok());
+        }
+    }
+
+    /// Reads the buttons and drives the LED while something waits for user presence.
+    /// Above the trussed syscall, which blocks during the wait, and below USB and NFC.
+    #[task(priority = 4, local = [buttons, gesture, leds])]
+    async fn user_presence(ctx: user_presence::Context) {
+        const POLL_MS: u32 = 10;
+        loop {
+            let now_ms = Mono::now().duration_since_epoch().to_millis();
+            crate::board::poll_buttons(ctx.local.buttons, ctx.local.gesture, now_ms);
+            crate::board::refresh_up_led(ctx.local.leds);
+            Mono::delay(POLL_MS.millis()).await;
+        }
+    }
+
+    /// Sends CCID time extension requests until the application has replied.
+    #[task(shared = [#[cfg(feature = "ccid")] ccid, #[cfg(feature = "ccid")] ccid_wait_extension_sender], local = [ccid_wait_extension_receiver], priority = 6)]
+    async fn ccid_wait_extension(ctx: ccid_wait_extension::Context) {
+        #[cfg(not(feature = "ccid"))]
+        let _ = ctx;
+        #[cfg(feature = "ccid")]
+        let mut ctx = ctx;
+        #[cfg(feature = "ccid")]
+        loop {
+            let ms = ctx.local.ccid_wait_extension_receiver.recv().await.unwrap();
+            Mono::delay(ms.0.millis()).await;
+            let next = ctx.shared.ccid.lock(|ccid| ccid.send_wait_extension());
+            let _ = ctx.local.ccid_wait_extension_receiver.try_recv();
+            if let usbd_ccid::Status::ReceivedData(ms) = next {
+                ctx.shared
+                    .ccid_wait_extension_sender
+                    .lock(|s| s.try_send(ms).ok());
+            }
         }
     }
 
@@ -345,7 +409,7 @@ mod app {
         let r = ctx.shared.apps.lock(|apps| {
             ctx.shared
                 .apdu_dispatch
-                .lock(|disp| apps.apdu_dispatch(|app_slice| disp.poll(app_slice)))
+                .lock(|disp| apps.apdu_dispatch(|apps, slot_apps| disp.poll_slots(apps, slot_apps)))
         });
         defmt::info!("nfc_drain: dispatch={:?}", defmt::Debug2Format(&r));
         // 3. Drain the response back through t4t to the reader.

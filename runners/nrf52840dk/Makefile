@@ -1,4 +1,4 @@
-.PHONY: build build-dk build-dk-nfc-only build-solo build-dk-test flash flash-jtag flash-jtag-test flash-set-key bacon clean-dfu
+.PHONY: build-apr build build-dk build-dk-nfc-only build-solo build-dk-test flash flash-jtag flash-jtag-test flash-set-key bacon clean-dfu
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 ELF      := ../../target/thumbv7em-none-eabihf/release/runner-nrf52840dk
@@ -50,6 +50,12 @@ build-dk-nfc-only:
 
 build-solo:
 	cargo build --release --no-default-features --features board-solo
+
+# April Brother USB dongle with six OpenPGP cards, as UF2 for its bootloader drive.
+build-apr:
+	cargo build --release --no-default-features --features board-apr,multicard
+	arm-none-eabi-objcopy -O binary $(ELF) $(ELF)-apr.bin
+	./uf2.py $(ELF)-apr.bin 0x26000 $(ELF)-apr.uf2
 
 # Builds with `test-up-control` on, which adds the `UP_CONTROL` static
 # the host-side test harness writes via probe-rs to drive user-presence

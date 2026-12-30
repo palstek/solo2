@@ -7,14 +7,19 @@
 //! lpc55 runner's `runner::init_board` split.
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, AtomicU8};
 
-use apdu_dispatch::dispatch::{ApduDispatch, Session};
+use apdu_dispatch::dispatch::{ApduDispatch, ContactSlots, Session};
 use apdu_dispatch::interchanges as apdu_interchanges;
 use ctaphid_dispatch::{Channel as CtapChannel, DefaultDispatch as CtaphidDispatchDefault};
 use interchange::Channel;
 use littlefs2::fs::{Allocation, Filesystem};
+#[cfg(not(feature = "board-apr"))]
+use nrf52840_hal::clocks::LfOscStarted;
+#[cfg(feature = "board-apr")]
+use nrf52840_hal::clocks::LfOscStopped;
 use nrf52840_hal::{
-    clocks::{Clocks, ExternalOscillator, Internal, LfOscStarted},
+    clocks::{Clocks, ExternalOscillator, Internal},
     rng::Rng,
     usbd::{UsbPeripheral, Usbd},
 };
@@ -25,16 +30,20 @@ use usb_device::{
     device::{UsbDevice, UsbDeviceBuilder, UsbVidPid},
 };
 #[cfg(feature = "ccid")]
-use usbd_ccid::Ccid;
+use usbd_ccid::{Ccid, Slots};
 use usbd_ctaphid::CtapHid;
 
 use crate::dispatch::Dispatch;
 use crate::flash::InternalFlashStorage;
-use crate::nfct::NfctDevice;
-use crate::types::{Apps, Board, RunnerStore, Trussed, VolatileStorage};
+use crate::types::{Apps, Board, RunnerStore, Trussed, VolatileStorage, CCID_SLOTS};
 use crate::CTAPHID_MESSAGE_SIZE;
 
+#[cfg(not(feature = "board-apr"))]
 pub type UsbClock = Clocks<ExternalOscillator, Internal, LfOscStarted>;
+// The bootloader also uses the LF clock, and starting it twice might never signal
+// completion. Nothing here needs it.
+#[cfg(feature = "board-apr")]
+pub type UsbClock = Clocks<ExternalOscillator, Internal, LfOscStopped>;
 pub type UsbBus = Usbd<UsbPeripheral<'static>>;
 pub type CtapHidClass = CtapHid<'static, 'static, 'static, UsbBus, CTAPHID_MESSAGE_SIZE>;
 #[cfg(feature = "ccid")]
@@ -65,17 +74,20 @@ pub struct BoardComponents {
     pub wallet_hid: WalletHidClass,
     pub wallet: crate::types::WalletSlot,
     pub power: POWER,
-    /// Buttons, hoisted out of the trussed `UserInterface` so the idle loop
-    /// can poll them (for both FIDO presence and wallet consent).
+    /// Buttons, hoisted out of the trussed `UserInterface` so the
+    /// `user_presence` task can poll them (for both FIDO presence and wallet consent).
     pub buttons: crate::board::Buttons,
     /// UP-indicator LEDs, hoisted out of the trussed `UserInterface` so the
-    /// idle loop can drive them for both FIDO presence and wallet consent.
+    /// `user_presence` task can drive them for both FIDO presence and wallet consent.
     pub leds: crate::board::Leds,
 }
 
 pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     static CLOCKS: StaticCell<UsbClock> = StaticCell::new();
-    let clocks = CLOCKS.init(Clocks::new(dp.CLOCK).start_lfclk().enable_ext_hfosc());
+    let clocks = Clocks::new(dp.CLOCK);
+    #[cfg(not(feature = "board-apr"))]
+    let clocks = clocks.start_lfclk();
+    let clocks = CLOCKS.init(clocks.enable_ext_hfosc());
 
     // Post-mortem: read POWER.RESETREAS to learn why the chip last reset,
     // then write-1-to-clear so the NEXT boot only sees the NEXT reset cause.
@@ -143,13 +155,27 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     static USB_APDU_CHANNEL: apdu_dispatch::interchanges::Channel = Channel::new();
     let (nfc_apdu_rq, nfc_apdu_rp) = NFC_APDU_CHANNEL.split().unwrap();
     let (usb_apdu_rq, usb_apdu_rp) = USB_APDU_CHANNEL.split().unwrap();
-    static APDU_SESSIONS: ConstStaticCell<[Session; 1]> = ConstStaticCell::new([Session::new()]);
-    let apdu_dispatch = ApduDispatch::new(usb_apdu_rp, nfc_apdu_rp, APDU_SESSIONS.take());
+    /// Slot of the current USB APDU, and the slots whose card was powered on or off.
+    static CCID_CURRENT_SLOT: AtomicU8 = AtomicU8::new(0);
+    static CCID_SLOT_RESETS: AtomicU32 = AtomicU32::new(0);
+    // One session per CCID slot; slot 0 is shared with NFC.
+    static APDU_SESSIONS: ConstStaticCell<heapless::Vec<Session, CCID_SLOTS>> =
+        ConstStaticCell::new(heapless::Vec::new());
+    let sessions = APDU_SESSIONS.take();
+    for _ in 0..CCID_SLOTS {
+        sessions.push(Session::new()).ok().unwrap();
+    }
+    let apdu_dispatch =
+        ApduDispatch::new(usb_apdu_rp, nfc_apdu_rp, sessions).with_contact_slots(ContactSlots {
+            current: &CCID_CURRENT_SLOT,
+            resets: &CCID_SLOT_RESETS,
+        });
 
     // Brings up libnfc_t4t.a (`nfc_t4t_setup` + `nfc_t4t_emulation_start`).
     // The returned handle is zero-sized — all NFC state lives inside the
     // library's own statics — so we drop it on return.
-    NfctDevice::new(
+    #[cfg(not(feature = "board-apr"))]
+    crate::nfct::NfctDevice::new(
         dp.NFCT,
         [uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5]],
     );
@@ -168,7 +194,16 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     // interface and contact APDUs (PIV/opcard/secrets) flow through
     // apdu_dispatch alongside the contactless NFC path.
     #[cfg(feature = "ccid")]
-    let ccid: CcidClass = Ccid::new(usb_bus, usb_apdu_rq, Some(b"solo2-nrf"));
+    let ccid: CcidClass = Ccid::with_slots(
+        usb_bus,
+        usb_apdu_rq,
+        Some(b"solo2-nrf"),
+        Slots {
+            count: CCID_SLOTS as u8,
+            current: &CCID_CURRENT_SLOT,
+            resets: &CCID_SLOT_RESETS,
+        },
+    );
     // CCID off: don't enumerate the contact interface. The contact APDU
     // requester is dropped (apdu_dispatch keeps the responder half so the
     // contactless NFC path still works).
@@ -196,11 +231,11 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     // load) so the persisted USB vid/pid/strings can drive enumeration — the USB
     // *classes* above only need the bus, but the *device* identity needs FS.
 
-    let (leds, buttons) = crate::board::init(dp.P0);
+    let (leds, buttons) = crate::board::init(dp.P0, dp.P1);
 
     // Storage:
     //   - `ifs` and `efs` are aliased to the same NVMC-backed filesystem
-    //     (256 KiB at 0x000C_0000). PIV / opcard hardcode some backup paths
+    //     (see flash.rs). PIV / opcard hardcode some backup paths
     //     to `Location::External`; pointing efs at the same flash FS makes
     //     those persist alongside the apps' main state.
     //   - `vfs` stays RAM-only (8 KiB) for true scratch.
@@ -262,10 +297,7 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     // that the FS is mounted. Defaults to SoloKeys 0x1209:0xbeee; a `wallet`
     // build can be set to emulate Ledger (0x2c97:0x7000) for host tools.
     let usbd = {
-        let mut fs = trussed::store::filestore::ClientFilestore::new(
-            littlefs2::path!("admin").into(),
-            store,
-        );
+        let mut fs = trussed::store::ClientFilestore::new(littlefs2::path!("admin").into(), store);
         let dc = admin_app::load_config::<_, crate::device_config::DeviceConfig>(&mut fs)
             .unwrap_or_default();
         let manufacturer: &'static str = if dc.usb.manufacturer.is_empty() {
