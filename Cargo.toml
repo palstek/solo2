@@ -16,6 +16,8 @@ members = [
     "components/admin-app",
     "cli",
 ]
+# Standalone workspaces.
+exclude = ["vendor", "runners/multicard-sim"]
 # `cargo run` / `cargo build` / `cargo test` at the workspace root operate on the
 # host CLI. `runners/pc` also ships binaries, so the CLI must be the *sole*
 # default member for `cargo run` to be unambiguous. Build the firmware explicitly
@@ -190,14 +192,15 @@ lpc55-hal          = { git = "https://github.com/solokeys/lpc55-hal", rev = "16e
 ctap-types         = { git = "https://github.com/solokeys/ctap-types", rev = "3a5bcecb5286630f38dcc3c65a8f500f7abf2d42" }
 # https://github.com/solokeys/fido-authenticator/tree/v0.5
 fido-authenticator = { git = "https://github.com/solokeys/fido-authenticator", rev = "fae4a1ec8f55d9abe53a7405faf310ef90f3eb71" }
-# https://github.com/solokeys/trussed/tree/v0.3
-trussed            = { git = "https://github.com/solokeys/trussed", rev = "2ea719b28245f0e68960e99aab16131f7f14d8ff" }
-trussed-core       = { git = "https://github.com/solokeys/trussed", rev = "2ea719b28245f0e68960e99aab16131f7f14d8ff" }
+# see vendor/README.md
+trussed            = { path = "vendor/trussed" }
+trussed-core       = { path = "vendor/trussed/core" }
 # Forked lpc55 (host) with the BCD CalVer-minor>999 version fix, used by the cli.
 # https://github.com/solokeys/lpc55-host/tree/v0.3
 lpc55 = { git = "https://github.com/solokeys/lpc55-host", rev = "4c57336ef18b804ae3bf9440edf7fc846e2b9a2b" }
-# https://github.com/solokeys/apdu-dispatch/tree/v0.5
-apdu-dispatch = { git = "https://github.com/solokeys/apdu-dispatch", rev = "730af3a3b0168741a65a2b5f472f99ac5e620216" }
+# see vendor/README.md
+apdu-dispatch = { path = "vendor/apdu-dispatch/dispatch" }
+usbd-ccid = { path = "vendor/usbd-ccid" }
 # https://github.com/solokeys/piv-authenticator/tree/v0.8
 piv-authenticator = { git = "https://github.com/solokeys/piv-authenticator", rev = "4bd37ef8c962dccf0a2cf65658438171b3d04ebf" }
 # https://github.com/leetronics/trussed-secrets-app/tree/fix-pin-protection-isolation

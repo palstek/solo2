@@ -155,7 +155,6 @@ dependencies = [
 [[package]]
 name = "apdu-dispatch"
 version = "0.4.0"
-source = "git+https://github.com/solokeys/apdu-dispatch?rev=730af3a3b0168741a65a2b5f472f99ac5e620216#730af3a3b0168741a65a2b5f472f99ac5e620216"
 dependencies = [
  "apdu-app",
  "delog",
@@ -4615,7 +4614,6 @@ dependencies = [
 [[package]]
 name = "trussed"
 version = "0.2.0"
-source = "git+https://github.com/solokeys/trussed?rev=2ea719b28245f0e68960e99aab16131f7f14d8ff#2ea719b28245f0e68960e99aab16131f7f14d8ff"
 dependencies = [
  "aead",
  "aes",
@@ -4695,7 +4693,6 @@ dependencies = [
 [[package]]
 name = "trussed-core"
 version = "0.2.2"
-source = "git+https://github.com/solokeys/trussed?rev=2ea719b28245f0e68960e99aab16131f7f14d8ff#2ea719b28245f0e68960e99aab16131f7f14d8ff"
 dependencies = [
  "heapless-bytes",
  "littlefs2-core",
@@ -4914,8 +4911,6 @@ checksum = "1f6cc3adc849b5292b4075fc0d5fdcf2f24866e88e336dd27a8943090a520508"
 [[package]]
 name = "usbd-ccid"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8acbc8d41fe1b6dc92347f5988a44252fc9e2511f7cb312fa23e9eee186bfdd3"
 dependencies = [
  "delog",
  "embedded-time",

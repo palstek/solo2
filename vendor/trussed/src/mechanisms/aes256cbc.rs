@@ -1,0 +1,174 @@
+use trussed_core::{
+    api::{reply, request},
+    types::{Mechanism, Message, ShortData},
+    Error,
+};
+
+use crate::key;
+use crate::service::MechanismImpl;
+use crate::store::Keystore;
+
+const AES256_KEY_SIZE: usize = 32;
+
+impl MechanismImpl for super::Aes256Cbc {
+    /// Encrypts the input *with zero IV*
+    fn encrypt(
+        &self,
+        keystore: &mut impl Keystore,
+        request: &request::Encrypt,
+    ) -> Result<reply::Encrypt, Error> {
+        use aes::Aes256;
+        use cbc::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+
+        type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+
+        let key_id = request.key;
+        let key = keystore.load_key(key::Secrecy::Secret, None, &key_id)?;
+        if !matches!(key.kind, key::Kind::Symmetric(AES256_KEY_SIZE)) {
+            return Err(Error::WrongKeyKind);
+        }
+
+        let symmetric_key: [u8; AES256_KEY_SIZE] = key
+            .material
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InternalError)?;
+
+        let iv = if let Some(nonce) = &request.nonce {
+            nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::MechanismParamInvalid)?
+        } else {
+            [0u8; 16]
+        };
+        let cipher = Aes256CbcEnc::new_from_slices(&symmetric_key, &iv).unwrap();
+
+        // buffer must have enough space for message+padding
+        let mut buffer = request.message.clone();
+        // // copy message to the buffer
+        // let pos = plaintext.len();
+        // buffer[..pos].copy_from_slice(plaintext);
+        let l = buffer.len();
+        // hprintln!(" aes256cbc encrypting l = {}B: {:?}", l, &buffer).ok();
+
+        // Encrypt message in-place.
+        let ciphertext = cipher
+            .encrypt_padded_mut::<NoPadding>(&mut buffer, l)
+            .map_err(|_| Error::MechanismParamInvalid)?;
+
+        let ciphertext = Message::try_from(ciphertext).unwrap();
+        Ok(reply::Encrypt {
+            ciphertext,
+            nonce: ShortData::new(),
+            tag: ShortData::new(),
+        })
+    }
+
+    fn wrap_key(
+        &self,
+        keystore: &mut impl Keystore,
+        request: &request::WrapKey,
+    ) -> Result<reply::WrapKey, Error> {
+        // TODO: need to check both secret and private keys
+        // let path = keystore.key_path(key::Secrecy::Secret, &request.key)?;
+        // let (serialized_key, _location) = keystore.load_key_unchecked(&path)?;
+
+        // let message: Message = serialized_key.material.try_to_byte_buf().map_err(|_| Error::InternalError)?;
+
+        let message = Message::try_from(
+            keystore
+                .load_key(key::Secrecy::Secret, None, &request.key)?
+                .material
+                .as_slice(),
+        )
+        .map_err(|_| Error::InternalError)?;
+
+        let encryption_request = request::Encrypt {
+            mechanism: Mechanism::Aes256Cbc,
+            key: request.wrapping_key,
+            message,
+            associated_data: request.associated_data.clone(),
+            nonce: request.nonce.clone(),
+        };
+        let encryption_reply = self.encrypt(keystore, &encryption_request)?;
+
+        let wrapped_key = encryption_reply.ciphertext;
+
+        Ok(reply::WrapKey { wrapped_key })
+    }
+
+    fn decrypt(
+        &self,
+        keystore: &mut impl Keystore,
+        request: &request::Decrypt,
+    ) -> Result<reply::Decrypt, Error> {
+        use aes::Aes256;
+        use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
+
+        type Aes256CbcDec = cbc::Decryptor<Aes256>;
+
+        let key_id = request.key;
+        let key = keystore.load_key(key::Secrecy::Secret, None, &key_id)?;
+        if !matches!(key.kind, key::Kind::Symmetric(AES256_KEY_SIZE)) {
+            return Err(Error::WrongKeyKind);
+        }
+
+        let symmetric_key: [u8; AES256_KEY_SIZE] = key
+            .material
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InternalError)?;
+
+        let iv = if request.nonce.is_empty() {
+            [0u8; 16]
+        } else {
+            request
+                .nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::MechanismParamInvalid)?
+        };
+        let cipher = Aes256CbcDec::new_from_slices(&symmetric_key, &iv).unwrap();
+
+        // buffer must have enough space for message+padding
+        let mut buffer = request.message.clone();
+        // // copy message to the buffer
+        // let pos = plaintext.len();
+        // buffer[..pos].copy_from_slice(plaintext);
+        // let l = buffer.len();
+
+        // Decrypt message in-place.
+        // Returns an error if buffer length is not multiple of block size
+        // hprintln!("encrypted: {:?}", &buffer).ok();
+        // hprintln!("symmetric key: {:?}", &symmetric_key).ok();
+        let plaintext = cipher
+            .decrypt_padded_mut::<NoPadding>(&mut buffer)
+            .map_err(|_| Error::MechanismParamInvalid)?;
+        // hprintln!("decrypted: {:?}", &plaintext).ok();
+        let plaintext = Message::try_from(plaintext).unwrap();
+
+        Ok(reply::Decrypt {
+            plaintext: Some(plaintext),
+        })
+    }
+
+    fn unsafe_inject_key(
+        &self,
+        keystore: &mut impl Keystore,
+        request: &request::UnsafeInjectKey,
+    ) -> Result<reply::UnsafeInjectKey, Error> {
+        if request.raw_key.len() != AES256_KEY_SIZE {
+            return Err(Error::InvalidSerializedKey);
+        }
+
+        let key_id = keystore.store_key(
+            request.attributes.persistence,
+            key::Secrecy::Secret,
+            key::Kind::Symmetric(request.raw_key.len()),
+            &request.raw_key,
+        )?;
+
+        Ok(reply::UnsafeInjectKey { key: key_id })
+    }
+}
