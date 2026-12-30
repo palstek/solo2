@@ -1,0 +1,18 @@
+[package]
+name = "multicard-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Simulates several OpenPGP cards behind one multi-slot PC/SC reader (test keys only)"
+
+# Own workspace: opcard's `virt` feature must not leak into the firmware's
+# feature resolution or lockfile.
+[workspace]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+opcard = { git = "https://github.com/Nitrokey/opcard-rs", tag = "v1.8.0", features = ["vpicc"] }
+trussed = { version = "0.2", features = ["virt"] }
+trussed-core = "0.2"
+vpicc = "0.1"
