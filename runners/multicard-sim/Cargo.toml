@@ -3,16 +3,20 @@ name = "multicard-sim"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Simulates several OpenPGP cards behind one multi-slot PC/SC reader (test keys only)"
+description = "Simulates several OpenPGP cards behind one multi-slot USB reader (test keys only)"
 
 # Own workspace: opcard's `virt` feature must not leak into the firmware's
 # feature resolution or lockfile.
 [workspace]
 
 [dependencies]
+apdu-dispatch = { path = "../../vendor/apdu-dispatch/dispatch" }
 clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
-opcard = { git = "https://github.com/Nitrokey/opcard-rs", tag = "v1.8.0", features = ["vpicc"] }
+heapless = "0.9"
+interchange = "0.3"
+opcard = { git = "https://github.com/Nitrokey/opcard-rs", tag = "v1.8.0", features = ["apdu-dispatch", "virt"] }
 trussed = { version = "0.2", features = ["virt"] }
 trussed-core = "0.2"
-vpicc = "0.1"
+usb-device = "0.2.9"
+usbd-ccid = { path = "../../vendor/usbd-ccid" }

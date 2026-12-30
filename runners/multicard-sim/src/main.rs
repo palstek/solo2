@@ -1,14 +1,29 @@
 //! Several OpenPGP cards sharing one trussed service, each in its own reader slot.
 //!
+//! The APDU path is the one of the firmware: `usbd-ccid` on a simulated USB bus and
+//! `apdu-dispatch`, connected by one interchange.
+//!
 //! FOR TESTING ONLY: trussed's `virt` platform seeds its RNG with a constant, so
 //! every key generated here is predictable.
 
-use std::{net::SocketAddr, path::PathBuf, thread, time::Instant};
+mod usb;
 
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU32, AtomicU8},
+    thread,
+    time::{Duration, Instant},
+};
+
+use apdu_dispatch::{
+    dispatch::{ApduDispatch, ContactSlots, Session},
+    interchanges::Channel,
+    App,
+};
 use clap::{Parser, ValueEnum};
 use opcard::{
     virt::dispatch::{Dispatch, BACKENDS},
-    Card, Options, VpiccCard,
+    Card, Options,
 };
 use trussed::{
     platform::{Platform as _, UserInterface},
@@ -16,19 +31,22 @@ use trussed::{
     virt::{self, StorageConfig, StoreConfig},
 };
 use trussed_core::types::{consent::Level, Bytes};
+use usbd_ccid::Slots;
 
-/// Must match the slot count of the vpcd driver.
 const CARDS: usize = 6;
 const CLIENT_IDS: [&str; CARDS] = ["card1", "card2", "card3", "card4", "card5", "card6"];
-/// The APDU buffers live on the stack.
-const STACK_SIZE: usize = 16 * 1024 * 1024;
+
+static CONTACT: Channel = Channel::new();
+static CONTACTLESS: Channel = Channel::new();
+static CURRENT_SLOT: AtomicU8 = AtomicU8::new(0);
+static SLOT_RESETS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Parser)]
 #[command(about = "Simulated multi-card OpenPGP token. TEST KEYS ONLY: the RNG is predictable.")]
 struct Args {
-    /// Port of the first vpcd slot; the following slots use the next ports.
-    #[arg(long, default_value_t = vpicc::DEFAULT_PORT)]
-    port: u16,
+    /// Unix socket on which the libusb shim reaches the simulated USB device.
+    #[arg(long)]
+    socket: PathBuf,
     /// Directory for the card contents (default: RAM only).
     #[arg(long)]
     state: Option<PathBuf>,
@@ -97,27 +115,36 @@ fn main() {
             CLIENT_IDS.map(|id| (id, BACKENDS)),
             Dispatch::with_hw_key(Bytes::from(b"multicard-sim")),
             |clients| {
-                thread::scope(|scope| {
-                    for (slot, client) in clients.into_iter().enumerate() {
-                        thread::Builder::new()
-                            .name(CLIENT_IDS[slot].into())
-                            .stack_size(STACK_SIZE)
-                            .spawn_scoped(scope, move || {
-                                let mut options = Options::default();
-                                options.serial = (slot as u32 + 1).to_be_bytes();
-                                let mut card = VpiccCard::new(Card::new(client, options));
-                                let port = args.port + slot as u16;
-                                let error = vpicc::connect_socket(SocketAddr::from((
-                                    vpicc::DEFAULT_HOST,
-                                    port,
-                                )))
-                                .and_then(|connection| connection.run(&mut card))
-                                .unwrap_err();
-                                eprintln!("slot {slot}: {error}");
-                            })
-                            .expect("failed to spawn card thread");
-                    }
-                })
+                let mut slot = 0;
+                let mut cards = clients.map(|client| {
+                    slot += 1;
+                    let mut options = Options::default();
+                    options.serial = u32::to_be_bytes(slot);
+                    Card::new(client, options)
+                });
+                let (requester, contact) = CONTACT.split().unwrap();
+                let (_, contactless) = CONTACTLESS.split().unwrap();
+                let slots = Slots {
+                    count: CARDS as u8,
+                    current: &CURRENT_SLOT,
+                    resets: &SLOT_RESETS,
+                };
+                let socket = args.socket.clone();
+                thread::spawn(move || usb::run(usb::Bus::default(), &socket, requester, slots));
+
+                let mut sessions = [const { Session::new() }; CARDS];
+                let mut dispatch = ApduDispatch::new(contact, contactless, &mut sessions)
+                    .with_contact_slots(ContactSlots {
+                        current: &CURRENT_SLOT,
+                        resets: &SLOT_RESETS,
+                    });
+                let [first, others @ ..] = &mut cards;
+                loop {
+                    let [a, b, c, d, e] = &mut *others;
+                    let slot_apps: &mut [&mut dyn App] = &mut [a, b, c, d, e];
+                    dispatch.poll_slots(&mut [first], slot_apps);
+                    thread::sleep(Duration::from_micros(200));
+                }
             },
         )
     });
