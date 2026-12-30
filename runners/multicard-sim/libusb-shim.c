@@ -63,16 +63,16 @@ static int transfer_all(int fd, void *data, size_t len, int out)
 }
 
 /* Returns the number of bytes received or a libusb error. */
-static int request(int op, unsigned int timeout, void *out, uint32_t out_len,
+static int request(int op, uint8_t endpoint, unsigned int timeout, void *out, uint32_t out_len,
 	void *in, uint32_t in_len)
 {
 	struct pipe *pipe = &device.pipes[op];
 	int32_t status = LIBUSB_ERROR_NO_DEVICE;
 	uint32_t len = 0;
-	unsigned char header[9] = { op };
+	unsigned char header[10] = { op, endpoint };
 	uint32_t request_len = op == OP_BULK_IN ? in_len : out_len;
-	memcpy(header + 1, &timeout, 4);
-	memcpy(header + 5, &request_len, 4);
+	memcpy(header + 2, &timeout, 4);
+	memcpy(header + 6, &request_len, 4);
 
 	pthread_mutex_lock(&pipe->lock);
 	if (pipe->fd < 0)
@@ -152,16 +152,18 @@ int libusb_get_device_descriptor(libusb_device *dev, struct libusb_device_descri
 	return n == LIBUSB_DT_DEVICE_SIZE ? 0 : n < 0 ? n : LIBUSB_ERROR_IO;
 }
 
+#define MAX_INTERFACES 4
+
 /* Everything libusb_get_active_config_descriptor() returns, in one allocation. */
 struct config {
 	struct libusb_config_descriptor config;
-	struct libusb_interface interface;
-	struct libusb_interface_descriptor alt;
-	struct libusb_endpoint_descriptor endpoints[4];
+	struct libusb_interface interfaces[MAX_INTERFACES];
+	struct libusb_interface_descriptor alts[MAX_INTERFACES];
+	struct libusb_endpoint_descriptor endpoints[MAX_INTERFACES][4];
 	unsigned char raw[512];
 };
 
-/* Handles a single interface with a single alternate setting. */
+/* Handles interfaces with a single alternate setting. */
 int libusb_get_active_config_descriptor(libusb_device *dev, struct libusb_config_descriptor **out)
 {
 	(void)dev;
@@ -172,33 +174,38 @@ int libusb_get_active_config_descriptor(libusb_device *dev, struct libusb_config
 	if (n < LIBUSB_DT_CONFIG_SIZE)
 		goto error;
 	memcpy(&c->config, c->raw, LIBUSB_DT_CONFIG_SIZE);
-	if (c->config.wTotalLength != n || c->config.bNumInterfaces != 1)
+	if (c->config.wTotalLength != n || c->config.bNumInterfaces > MAX_INTERFACES)
 		goto error;
-	c->config.interface = &c->interface;
-	c->interface.altsetting = &c->alt;
-	c->alt.endpoint = c->endpoints;
+	c->config.interface = c->interfaces;
 
-	int endpoints = 0;
+	struct libusb_interface_descriptor *alt = NULL;
+	int interfaces = 0, endpoints = 0;
 	for (int i = c->raw[0]; i < n; i += c->raw[i]) {
 		const unsigned char *p = c->raw + i;
 		if (i + 2 > n || p[0] < 2 || i + p[0] > n)
 			goto error;
 		if (p[1] == LIBUSB_DT_INTERFACE && p[0] == LIBUSB_DT_INTERFACE_SIZE) {
-			if (c->interface.num_altsetting++)
+			if (interfaces == c->config.bNumInterfaces
+				|| (alt && endpoints != alt->bNumEndpoints))
 				goto error;
-			memcpy(&c->alt, p, LIBUSB_DT_INTERFACE_SIZE);
+			alt = &c->alts[interfaces];
+			memcpy(alt, p, LIBUSB_DT_INTERFACE_SIZE);
+			alt->endpoint = c->endpoints[interfaces];
+			c->interfaces[interfaces].altsetting = alt;
+			c->interfaces[interfaces++].num_altsetting = 1;
+			endpoints = 0;
 		} else if (p[1] == LIBUSB_DT_ENDPOINT && p[0] == LIBUSB_DT_ENDPOINT_SIZE) {
-			if (endpoints == 4)
+			if (alt == NULL || endpoints == 4)
 				goto error;
-			memcpy(&c->endpoints[endpoints++], p, LIBUSB_DT_ENDPOINT_SIZE);
-		} else if (endpoints == 0 && c->interface.num_altsetting) {
+			memcpy(&c->endpoints[interfaces - 1][endpoints++], p, LIBUSB_DT_ENDPOINT_SIZE);
+		} else if (alt && endpoints == 0) {
 			/* class descriptor of the interface */
-			if (c->alt.extra == NULL)
-				c->alt.extra = p;
-			c->alt.extra_length += p[0];
+			if (alt->extra == NULL)
+				alt->extra = p;
+			alt->extra_length += p[0];
 		}
 	}
-	if (c->interface.num_altsetting != 1 || endpoints != c->alt.bNumEndpoints)
+	if (interfaces != c->config.bNumInterfaces || endpoints != alt->bNumEndpoints)
 		goto error;
 	*out = &c->config;
 	return 0;
@@ -299,7 +306,7 @@ int libusb_control_transfer(libusb_device_handle *handle, uint8_t type, uint8_t 
 	unsigned char setup[8] = { type, req, value, value >> 8, index, index >> 8, len, len >> 8 };
 	if (!(type & LIBUSB_ENDPOINT_IN) && len)
 		return LIBUSB_ERROR_NOT_SUPPORTED;
-	return request(OP_CONTROL, timeout, setup, sizeof(setup), data, len);
+	return request(OP_CONTROL, 0, timeout, setup, sizeof(setup), data, len);
 }
 
 int libusb_bulk_transfer(libusb_device_handle *handle, unsigned char endpoint,
@@ -307,8 +314,8 @@ int libusb_bulk_transfer(libusb_device_handle *handle, unsigned char endpoint,
 {
 	(void)handle;
 	int in = endpoint & LIBUSB_ENDPOINT_IN;
-	int n = in ? request(OP_BULK_IN, timeout, NULL, 0, data, length)
-		: request(OP_BULK_OUT, timeout, data, length, NULL, 0);
+	int n = in ? request(OP_BULK_IN, endpoint, timeout, NULL, 0, data, length)
+		: request(OP_BULK_OUT, endpoint, timeout, data, length, NULL, 0);
 	*transferred = n < 0 ? 0 : in ? n : length;
 	return n < 0 ? n : 0;
 }

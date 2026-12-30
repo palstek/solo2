@@ -3,7 +3,7 @@
 //! The host side is a Unix socket that `libusb-shim.c` connects to. Every connection
 //! carries one transfer at a time:
 //!
-//! - request: operation (`u8`), timeout in ms, length (`u32` LE each), data
+//! - request: operation, endpoint (`u8` each), timeout in ms, length (`u32` LE each), data
 //! - reply: status (`i32` LE, a libusb error code), length (`u32` LE), data
 
 use std::{
@@ -243,10 +243,10 @@ impl UsbBus for Bus {
 
 fn serve(mut stream: UnixStream, bus: &Bus) -> io::Result<()> {
     loop {
-        let mut header = [0; 9];
+        let mut header = [0; 10];
         stream.read_exact(&mut header)?;
         let field = |i: usize| u32::from_le_bytes(header[i..][..4].try_into().unwrap());
-        let (op, timeout, len) = (header[0], field(1), field(5) as usize);
+        let (op, timeout, len) = (header[0], field(2), field(6) as usize);
         let deadline =
             (timeout != 0).then(|| Instant::now() + Duration::from_millis(timeout.into()));
         // A bulk IN request has no data; its length is the size of the host's buffer.

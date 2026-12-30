@@ -8,6 +8,9 @@ driven by the regular Linux CCID driver.
 
 Uses its own GNUPGHOME and pcscd and signs via `ssh-keygen -Y sign`, neither
 the user's keyring nor real cards are involved.
+
+$E2E_TOKEN replaces the simulator by another program with the same options, for
+example renode/dongle.py.
 """
 
 import ctypes
@@ -24,7 +27,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PREFIX = Path(sys.argv[1]).resolve()
 RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"]) / "solo-multicard"
-SIM = HERE / "target/release/multicard-sim"
+SIM = Path(os.environ.get("E2E_TOKEN", HERE / "target/release/multicard-sim"))
 
 ROLES = [
     "ARBEIT Git",
@@ -80,7 +83,7 @@ def run(*cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=30, **kw)
 
 
-def wait_for(condition, seconds=10):
+def wait_for(condition, seconds=30):
     end = time.monotonic() + seconds
     while not condition():
         if time.monotonic() > end:
@@ -254,7 +257,7 @@ def main():
         by_slot = {}
         for key in keys:
             m = re.search(r"cardno:(\S+)", key)
-            slot = int(re.sub(r"\D", "", m.group(1))[-8:], 16) - 1 if m else len(by_slot)
+            slot = int(m.group(1)[-1], 16) - 1 if m else len(by_slot)
             by_slot[slot] = work / f"key{slot}.pub"
             by_slot[slot].write_text(key + "\n")
         check("six distinct public keys", len({k.split()[1] for k in keys}) == 6)

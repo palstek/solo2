@@ -55,9 +55,23 @@ If the build fails with `'stdbool.h' file not found`, set
 
 `scdaemon.conf` needs `disable-ccid`: GnuPG's built-in CCID driver only talks to slot 0.
 
+## Firmware image in an emulator
+
+`renode/dongle.py` runs the firmware of the [April Brother dongle](../nrf52840dk) in
+[Renode](https://renode.io) (tested with 1.17.1) and offers it to the same test. It
+models the USB controller, button and LED, and reports the peak stack usage in
+`sim.log`.
+
+```bash
+make -C ../nrf52840dk build-apr
+export RENODE=/path/to/renode
+export FIRMWARE=../../target/thumbv7em-none-eabihf/release/runner-nrf52840dk
+E2E_TOKEN=renode/dongle.py ./e2e.py ~/.cache/solo-multicard --keep
+```
+
 ## Not covered
 
-RAM and stack usage, timing, NFC and the USB peripheral of the LPC55S69. The
-firmware variant is built with `make build-multicard` (Solo 2) or
+NFC and real hardware: timing, clocks and the USB peripherals. The simulator does not
+show the RAM and stack usage of the LPC55S69 either. The LPC55S69 variant is built with `make build-multicard` (Solo 2) or
 `make build-multicard-evk` (LPC55S69-EVK) in [`runners/lpc55`](../lpc55). It has not
 run on hardware yet: validate it on an EVK before flashing a Hacker key.
